@@ -2,7 +2,11 @@
 import pillow_avif
 from PIL import Image
 from .utils import spinner, get_metadata_directory, log, archive_metadata, find_case_insensitive_files
-from .utils import copy_file, download_file
+from .public_http import fetch_public_url, new_public_session
+from .utils import copy_file, HTTP_TIMEOUT
+
+MAX_IMAGE_BYTES = 50 * 1024 * 1024
+IMAGE_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
 
 class PodcastImage:
     def __init__(self, podcast, config):
@@ -176,10 +180,12 @@ class PodcastImage:
 
         :param image_url: The URL of the image to download.
         """
-        status = download_file(image_url, target_path)
-        if status:
-            log(f"Downloaded image to {target_path}", "debug")
-        else:
+        # The URL comes from the feed, not from the user: public addresses only.
+        fetched = fetch_public_url(new_public_session(IMAGE_USER_AGENT), image_url, MAX_IMAGE_BYTES, timeout=HTTP_TIMEOUT)
+        if not fetched or not fetched[0]:
+            log(f"Could not download image from {image_url}", "warning")
             return False
-        
+        with open(target_path, "wb") as image_file:
+            image_file.write(fetched[0])
+        log(f"Downloaded image to {target_path}", "debug")
         return True        

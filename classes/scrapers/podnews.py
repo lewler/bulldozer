@@ -2,7 +2,7 @@
 import requests
 from urllib.parse import urlparse
 from bs4 import BeautifulSoup
-from ..utils import spinner, log, announce, ask_yes_no, get_from_cache, write_to_cache
+from ..utils import spinner, log, announce, ask_yes_no, get_from_cache, write_to_cache, HTTP_TIMEOUT
 
 class Podnews:
     def __init__(self, url):
@@ -24,11 +24,18 @@ class Podnews:
             headers = {
                 "User-Agent": "Mozilla/5.0"
             }
-            response = requests.get(url, cookies=cookies, headers=headers)
+            try:
+                response = requests.get(url, cookies=cookies, headers=headers, timeout=HTTP_TIMEOUT)
+            except requests.exceptions.RequestException as e:
+                spin.fail('✖')
+                log(f"Podnews scraping failed: {e}", "error")
+                return None
             if response.status_code != 200:
                 spin.fail('✖')
                 log(f"Podnews scraping failed with status code {response.status_code}", "error")
                 log(response.text, "debug")
+                # Not cached: an error page would otherwise be served for the next 24 hours.
+                return None
 
             write_to_cache(key, response.content, 'wb')
             spin.ok('✔')
@@ -104,7 +111,7 @@ class Podnews:
             return None
         
         soup = BeautifulSoup(data, "html.parser")
-        results_container = soup.find("h2", text="Podcasts")
+        results_container = soup.find("h2", string="Podcasts")
         if not results_container:
             announce("No podcasts found at Podnews.", "info")
             return None

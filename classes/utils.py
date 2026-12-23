@@ -1,13 +1,17 @@
 # utils.py
 import subprocess
+import shlex
 import logging
 import yaml
 import re
 import shutil
 import fnmatch
 import requests
+import gzip
+import zlib
 import platform
 import os
+import sys
 from datetime import datetime
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,6 +19,10 @@ from yaspin import yaspin
 from titlecase import titlecase
 from logging.handlers import RotatingFileHandler
 from .cache import Cache
+
+# Seconds to wait for a remote server before giving up (connect, and between bytes).
+# Without it a stalled tracker or API hangs the whole run.
+HTTP_TIMEOUT = 30
 
 # Global state to track if user selected "yes to all"
 _yes_to_all = False
@@ -27,28 +35,38 @@ def reset_yes_to_all():
     global _yes_to_all
     _yes_to_all = False
 
-def run_command(command, progress_description=None, track_progress=False, total_episodes=None):
+def run_command(command, progress_description=None, track_progress=False, total_episodes=None, secrets=()):
     """
-    Run a shell command and return the output.
+    Run a command and return the output.
 
-    :param command: The shell command to run.
+    The command is a list of arguments and is executed directly, never through a
+    shell: folder names and feed titles end up in it, and characters such as
+    $, ` or " in them must stay literal.
+
+    :param command: The program and its arguments, as a list.
     :param progress_description: The description to display during progress.
     :param track_progress: If True, track the progress of the command.
     :param total_episodes: The total number of episodes to track progress.
+    :param secrets: Argument values (e.g. an announce URL with a passkey) to keep out of the log.
 
     :return: The output of the command and the return code.
     """
+    command = [str(argument) for argument in command]
+    # Resolve the program ourselves so wrapper scripts (podcast-dl.cmd on Windows) are found.
+    command[0] = shutil.which(command[0]) or command[0]
     output = []
     episode_count = 0
     completed_episodes = set()  # Track unique episode numbers/completions to avoid double counting
-    log(f"Running command: {command}", "info")
+    secret_values = {str(secret) for secret in secrets if secret}
+    loggable_command = shlex.join("<redacted>" if argument in secret_values else argument for argument in command)
+    log(f"Running command: {loggable_command}", "info")
     if progress_description:
         log(f"Progress description: {progress_description}", "info")
     if track_progress and total_episodes:
         log(f"Tracking progress for {total_episodes} episodes", "info")
     try:
         with spinner(progress_description) as spin:
-            process = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             log(f"Command process started with PID: {process.pid}", "info")
             for line in iter(process.stdout.readline, b''):
                 if line:
@@ -279,7 +297,7 @@ def announce(text, type=None):
         prepend = "🎉"
     print(f"{prepend}{text}")
 
-def ask_yes_no(question, allow_all=False):
+def ask_yes_no(question, allow_all=False, default_yes=False):
     """
     Ask a yes/no question.
 
@@ -295,10 +313,15 @@ def ask_yes_no(question, allow_all=False):
         log(f"Auto-answering 'yes' to file overwrite prompt (allow_all=True)", "debug")
         return True
     
-    prompt_suffix = " (y/N/A for all)" if allow_all else " (y/N)"
+    if allow_all:
+        prompt_suffix = " (Y/n/A for all)" if default_yes else " (y/N/A for all)"
+    else:
+        prompt_suffix = " (Y/n)" if default_yes else " (y/N)"
     
     while True:
         response = input(f"❓{question}{prompt_suffix}: ").strip().lower()
+        if response == '':
+            return bool(default_yes)
         if response == 'y':
             return True
         elif response == 'a' and allow_all:
@@ -307,20 +330,106 @@ def ask_yes_no(question, allow_all=False):
             return True
         else:
             return False
-        
-def take_input(prompt):
+
+def is_interactive_terminal():
+    """
+    Check if Bulldozer is running in an interactive terminal session.
+
+    :return: True when both stdin and stdout are TTYs, otherwise False.
+    """
+    stdin = getattr(sys, "stdin", None)
+    stdout = getattr(sys, "stdout", None)
+    return bool(stdin and stdout and stdin.isatty() and stdout.isatty())
+
+def choose_option(question, options, default=None):
+    """
+    Ask the user to choose one option from a dict of value -> label.
+
+    :param question: The question to ask.
+    :param options: Mapping of option value to label.
+    :param default: Default option value to use when the user presses enter.
+    :return: The selected option value as a string.
+    """
+    if not options:
+        raise ValueError(f"No options available for: {question}")
+
+    announce(question, "info")
+    for option_value, label in options.items():
+        suffix = " [default]" if default is not None and str(option_value) == str(default) else ""
+        print(f"  {option_value}: {label}{suffix}")
+
+    while True:
+        prompt_suffix = f" [{default}]" if default is not None else ""
+        response = input(f"❓Enter choice{prompt_suffix}: ").strip()
+        if response == "" and default is not None:
+            return str(default)
+        if response in {str(option) for option in options}:
+            return str(response)
+        announce("Please enter one of the listed option IDs.", "warning")
+
+def ask_yes_no_default(question, default=False):
+    """
+    Ask a yes/no question with an explicit default.
+
+    :param question: The question to ask.
+    :param default: The default boolean value when the user presses enter.
+    :return: True if the answer is yes, False otherwise.
+    """
+    prompt_suffix = " (Y/n)" if default else " (y/N)"
+
+    while True:
+        response = input(f"❓{question}{prompt_suffix}: ").strip().lower()
+        if response == "":
+            return default
+        if response == "y":
+            return True
+        if response == "n":
+            return False
+        announce("Please answer y or n.", "warning")
+
+def take_input(prompt, default=None):
     """
     Take input from the user.
 
     :param prompt: The prompt to display.
+    :param default: Optional default value when the user presses enter.
     :return: The user's input.
     """
     while True:
-        response = input(f"❓{prompt}: ").strip()
+        prompt_suffix = f" [{default}]" if default not in (None, "") else ""
+        response = input(f"❓{prompt}{prompt_suffix}: ").strip()
         if response == '':
+            if default is not None:
+                return str(default)
             return None
         else:
             return response
+
+def choose_option(question, options, default=None):
+    """
+    Ask the user to choose one option from a dict of value -> label.
+
+    :param question: The question to ask.
+    :param options: Mapping of option value to label.
+    :param default: Default option value to use when the user presses enter.
+    :return: The selected option value as a string.
+    """
+    if not options:
+        raise ValueError(f"No options available for: {question}")
+
+    announce(question, "info")
+    for option_value, label in options.items():
+        suffix = " [default]" if default is not None and str(option_value) == str(default) else ""
+        print(f"  {option_value}: {label}{suffix}")
+
+    while True:
+        prompt_suffix = f" [{default}]" if default is not None else ""
+        response = input(f"❓Enter choice{prompt_suffix}: ").strip()
+        if response == "" and default is not None:
+            return str(default)
+        if response in {str(option) for option in options}:
+            return str(response)
+        announce("Please enter one of the listed option IDs.", "warning")
         
 def get_metadata_directory(folder_path, config):
     """
@@ -550,17 +659,57 @@ def download_file(url, target_path):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
         "Accept-Language": "en-US,en;q=0.9",
-        "Accept-Encoding": "gzip, deflate, br",
+        "Accept-Encoding": "gzip, deflate",
         "Connection": "keep-alive"
     }
 
     try:
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
         response.raise_for_status()
+        content = response.content
+        encoding = (response.headers.get("Content-Encoding") or "").lower()
+        if encoding == "br":
+            try:
+                import brotli
+                content = brotli.decompress(content)
+            except Exception as e:
+                log("Failed to decompress Brotli content", "error")
+                log(e, "debug")
+                return False
+        elif encoding in {"gzip", "x-gzip"}:
+            try:
+                content = gzip.decompress(content)
+            except OSError as e:
+                log("Gzip decoding failed; using raw content instead.", "debug")
+                log(e, "debug")
+        elif encoding == "deflate":
+            try:
+                content = zlib.decompress(content)
+            except zlib.error as e:
+                log("Deflate decoding failed; using raw content instead.", "debug")
+                log(e, "debug")
+        else:
+            if content.startswith(b"\x1f\x8b"):
+                try:
+                    content = gzip.decompress(content)
+                except OSError as e:
+                    log("Gzip magic detected but decoding failed; using raw content instead.", "debug")
+                    log(e, "debug")
+            elif content.startswith(b"\x78\x01") or content.startswith(b"\x78\x9c") or content.startswith(b"\x78\xda"):
+                try:
+                    content = zlib.decompress(content)
+                except zlib.error as e:
+                    log("Deflate magic detected but decoding failed; using raw content instead.", "debug")
+                    log(e, "debug")
+
         with target_path.open('wb') as file:
-            file.write(response.content)
+            file.write(content)
     except requests.exceptions.RequestException as e:
         log(f"An error occurred while downloading {url}", "error")
+        log(e, "debug")
+        return False
+    except (OSError, zlib.error) as e:
+        log(f"An error occurred while decompressing {url}", "error")
         log(e, "debug")
         return False
     
@@ -634,6 +783,47 @@ def fix_folder_name(name):
     new_name = perform_replacements(name, config.get('title_replacements', [])).strip()
     return titlecase(new_name, callback=lambda word, **kwargs: special_capitalization(word, config, None, **kwargs))
 
+NAMING_STYLES = {
+    # "Podcast Name - 2018-11-30 Title.mp3" (0.7.4 and earlier)
+    "classic": {
+        "episode_template": "{{podcast_title}} - {{release_year}}-{{release_month}}-{{release_day}} {{title}}",
+        "numbered_episode_pattern": r"^(.* - )(\d{4}-\d{2}-\d{2}) (\d+)\. (.*)(\.\w+)",
+        "conflicing_dates_replacement": "{prefix} - {date} Ep. {episode} - {suffix}",
+    },
+    # "2018-11-30 Title.mp3"
+    "date_first": {
+        "episode_template": "{{release_year}}-{{release_month}}-{{release_day}} {{title}}",
+        "numbered_episode_pattern": r"^(\d{4}-\d{2}-\d{2})\s+(Ep\.?|Episode|E|Part)\s*(\d+)\s*-\s*(.*)(\.\w+)$",
+        "conflicing_dates_replacement": "{date} Ep. {episode} - {title}",
+    },
+}
+DEFAULT_NAMING_STYLE = "classic"
+
+
+def get_naming_style(config):
+    """
+    The configured episode file naming style ('file_naming').
+    """
+    style = str((config or {}).get("file_naming") or DEFAULT_NAMING_STYLE).strip().lower()
+    if style not in NAMING_STYLES:
+        log(f"Unknown file_naming '{style}', using '{DEFAULT_NAMING_STYLE}'", "warning")
+        return DEFAULT_NAMING_STYLE
+    return style
+
+
+def get_naming_setting(config, key):
+    """
+    A setting whose default depends on the naming style. A value set in the
+    config wins; when it is left empty the style's own value is used.
+    """
+    config = config or {}
+    if key == "episode_template":
+        configured = (config.get("podcast_dl") or {}).get(key)
+    else:
+        configured = config.get(key)
+    return configured or NAMING_STYLES[get_naming_style(config)][key]
+
+
 def rename_folder(podcast, name, spin=None):
     new_folder_path = podcast.folder_path.parent / name
     if new_folder_path.exists():
@@ -649,5 +839,7 @@ def rename_folder(podcast, name, spin=None):
 
     podcast.folder_path.rename(new_folder_path)
     log(f"Folder renamed to {new_folder_path}", "debug")
+    from .split_run_state import record_folder_rename  # imported here: that module imports this one
+    record_folder_rename(getattr(podcast, "config", None), podcast.folder_path, new_folder_path)
     podcast.folder_path = new_folder_path
     podcast.name = name

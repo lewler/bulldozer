@@ -163,10 +163,12 @@ class DataFormatter:
         replacements = settings.get('replacements', None)
         if not replacements:
             return data
-        for replacement in replacements:
-            pattern = replacement.get('pattern', None)
-            replacement = replacement.get('replacement', None)
-            if not pattern or not replacement:
+        formatted = text
+        for item in replacements:
+            pattern = item.get('pattern', None)
+            substitute = item.get('replacement', None)
+            if not pattern or substitute is None:
                 continue
-            formatted = re.sub(pattern, replacement, text)
+            # Each replacement builds on the previous one.
+            formatted = re.sub(pattern, substitute, formatted)
         return self.append_data(data, source, prop+'_formatted', formatted)

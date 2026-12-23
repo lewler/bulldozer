@@ -35,7 +35,7 @@ MediaInfo analysis of {{ mediainfo.file }}:
 [i]{%- if podchaser.description_formatted %}{{ podchaser.description_formatted }}{%- else %}{{ podchaser.description }}{%- endif %}[/i]
 
 {% if podchaser.webUrl %}{{ add_link(podchaser.webUrl, 'Official Website') }}{%- endif %}
-{%- if podchaser.rssUrl %}{%- if podchaser.webUrl %} | {% endif %}{{ add_link(podchaser.rssUrl, 'RSS Feed') }}{%- endif %}
+{%- if podchaser.rssUrl and publish_feed_url %}{%- if podchaser.webUrl %} | {% endif %}{{ add_link(podchaser.rssUrl, 'RSS Feed') }}{%- endif %}
 {%- if podchaser.spotifyId %} | {{ add_link('https://open.spotify.com/show/' ~ podchaser.spotifyId, 'Spotify') }}{%- endif %}
 {%- if podchaser.applePodcastsId %} | {{ add_link('https://podcasts.apple.com/us/podcast/id' ~ podchaser.applePodcastsId, 'Apple Podcasts') }}{%- endif %}
 {%- if podchaser.url %} | {{ add_link(podchaser.url, 'Podchaser') }}{%- endif %}
@@ -71,7 +71,7 @@ Apple Podcasts Rating: [b]{{ podnews.appleRating }}[/b] ({%- if not podnews.appl
 [i]{%- if podcastindex.description_formatted %}{{ podcastindex.description_formatted }}{%- else %}{{ podcastindex.description }}{%- endif %}[/i]
 
 {% if podcastindex.link %}{{ add_link(podcastindex.link, 'Official Website') }}{%- endif %}
-{%- if podcastindex.url %} | {{ add_link(podcastindex.url, 'RSS Feed') }}{%- endif %}
+{%- if podcastindex.url and publish_feed_url %} | {{ add_link(podcastindex.url, 'RSS Feed') }}{%- endif %}
 {%- if podcastindex.itunesId %} | {{ add_link('https://podcasts.apple.com/us/podcast/id' ~ podcastindex.itunesId, 'Apple Podcasts') }}{%- endif %}
 {%- if podnews and podnews.url %} | {{ add_link(podnews.url, 'Podnews') }}{%- endif %}
 {%- if podcastindex and podcastindex.id %} | {{ add_link('https://podcastindex.org/podcast/' ~ podcastindex.id, 'Podcastindex') }}{% endif %}
@@ -134,6 +134,11 @@ This upload has files in mixed file formats.[spoiler][code]{{ file_format_breakd
 These files are not {{ file_format }}:[spoiler][code]{{ differing_file_formats }}[/code][/spoiler]
 {%- endif %}
 {%- endif %}
+{%- endif %}
+
+{%- if upload_notes %}
+
+{{ upload_notes }}
 {%- endif %}
 
 [size=10]Powered by [url=https://github.com/lewler/bulldozer]Bulldozer[/url] - Breaking Down Walls™ Since 2024[/size]
