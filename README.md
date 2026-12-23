@@ -67,7 +67,7 @@ Note that you do not need to copy the entire file, and you do not need to add va
 
 ### UNIT3D Upload Configuration
 
-Bulldozer can now submit completed podcast uploads directly to a UNIT3D tracker such as Unwalled by using the normal web upload form. The upload stage is optional and disabled by default.
+Bulldozer can now submit completed podcast uploads directly to a UNIT3D tracker by using the normal web upload form. The upload stage is optional and disabled by default.
 
 Example override:
 
@@ -75,8 +75,8 @@ Example override:
 upload:
   active: true
   backend: unit3d_web
-  base_url: https://unwalled.cc
-  cookie_file: data/cookies/UNW.txt
+  base_url: https://tracker.org
+  cookie_file: data/cookies/TRA.txt
   download_uploaded_torrent: true
 
 client:
@@ -92,7 +92,7 @@ client:
 Notes:
 - Export the tracker session cookies in Netscape `cookies.txt` format.
 - Tracker category, type, anonymity, personal release, ads-removed, and extra keywords are resolved at runtime during the upload flow.
-- For no-meta trackers like Unwalled, the uploader will require a square cover JPG and a 16:9 banner JPG unless `upload.require_images` is disabled.
+- For no-meta trackers, the uploader will require a square cover JPG and a 16:9 banner JPG unless `upload.require_images` is disabled.
 - After a successful upload, Bulldozer can download the tracker-returned `.torrent` file separately so you can seed with the tracker version.
 - qBittorrent injection uses `client.save_path` when set, otherwise the parent of the processed folder, so qBittorrent can recheck and seed the existing data. `client.save_path` must be the place qBittorrent sees the prepared folder in (it only differs from Bulldozer's own path when qBittorrent runs in a container with a different mount point). When the two differ Bulldozer warns and always lets qBittorrent recheck, even with `client.skip_checking: true`.
 - RSS feed URLs (from the feed itself, Podchaser or Podcast Index) are not added to the report links or the tracker description unless you set `publish_feed_url: true`. Custom templates receive the setting as `publish_feed_url`. Leave it off for private or premium feeds: their URL contains your personal token.
@@ -135,8 +135,8 @@ Notes:
 - The normal rerun UX now collapses that into a single per-year choice: `skip`, `redo_all`, or `select`, so you are not forced through five separate yes/no questions just to rerun one year.
 - If a saved yearly split state exists but some year folders are missing from the staging root, Bulldozer now detects that mismatch up front and offers to rebuild the missing yearly folders from the source folder instead of silently queuing only the one remaining year.
 - qBittorrent presence checks now use the torrent infohash, so reruns can tell you when a tracker torrent is already in the client instead of blindly reinjecting it.
-- The Unwalled title helper now formats current incomplete same-year slices as `YYYY Month - Month YYYY`, for example `Wine About It [2026 January - March 2026/M4A - 192kbps]`.
-- Episode files keep the `Podcast Name - 2018-11-30 Title.mp3` names by default. Set `file_naming: date_first` for sortable names without the podcast name, for example `2018-11-30 JIBO IS DEAD!!.mp3` or `2018-12-21 Ep. 01 - Bent iPad Pros.mp3`, which matches Unwalled's broadcast-order sorting. With that setting, folders organized with the default names are renamed when Bulldozer processes them again, which changes the file names inside their existing torrents.
+- The title helper now formats current incomplete same-year slices as `YYYY Month - Month YYYY`, for example `Wine About It [2026 January - March 2026/M4A - 192kbps]`.
+- Episode files keep the `Podcast Name - 2018-11-30 Title.mp3` names by default. Set `file_naming: date_first` for sortable names without the podcast name, for example `2018-11-30 JIBO IS DEAD!!.mp3` or `2018-12-21 Ep. 01 - Bent iPad Pros.mp3`. With that setting, folders organized with the default names are renamed when Bulldozer processes them again, which changes the file names inside their existing torrents.
 - With `file_naming: date_first`: a leading episode marker (`Ep. 07 - Title`, `Episode 5: Title`) is dropped when the date is unique and kept as `Ep. NN - ` when several episodes share the broadcast date. Words and numbers inside the title itself (`Part 2`, `Episode 1 Review`) are left alone, and the podcast name is only removed when it is a separate prefix or suffix (`Show - Title`).
 - A rename never replaces another file: if two episodes would end up with the same name, the second keeps its current name and a warning is shown.
 
