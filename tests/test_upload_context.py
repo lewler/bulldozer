@@ -12,7 +12,7 @@ from classes.upload_context import (
 
 
 class UploadContextHelpersTest(unittest.TestCase):
-    def test_sanitize_upload_title_reformats_unwalled_title(self):
+    def test_sanitize_upload_title_reformats_tracker_title(self):
         title = "Wine & About It (Patreon) [2024/MP3-320 kbps]"
         self.assertEqual(
             sanitize_upload_title(title, "Patreon"),
@@ -76,8 +76,8 @@ class UploadContextHelpersTest(unittest.TestCase):
             "2023-2024",
         )
 
-    def test_name_unwalled_template_includes_year_for_split_packs(self):
-        template_path = Path(__file__).resolve().parent.parent / "templates" / "name-unwalled.tpl"
+    def test_name_unit3d_template_includes_year_for_split_packs(self):
+        template_path = Path(__file__).resolve().parent.parent / "templates" / "name-unit3d.tpl"
         template = Template(template_path.read_text())
         rendered = template.render(
             name_clean="Wine About It",

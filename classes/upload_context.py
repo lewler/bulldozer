@@ -287,7 +287,7 @@ class UploadContextBuilder:
         language = self._extract_language()
         if language and not language.lower().startswith("en"):
             warnings.append(
-                "This podcast appears to be non-English. Unwalled requires an English translation in the title and description."
+                "This podcast appears to be non-English. The tracker requires an English translation in the title and description."
             )
         if self.config.get("upload", {}).get("require_images", True):
             warnings.append("Confirm the banner image is relevant, 16:9, and not AI-generated before uploading.")

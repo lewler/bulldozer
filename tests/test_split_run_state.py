@@ -97,7 +97,7 @@ class SplitRunStateTest(unittest.TestCase):
             root = Path(temp_dir)
             grind_root = root / "grind"
             grind_root.mkdir()
-            legacy_root = root / ".unwalled-wine-about-it"
+            legacy_root = root / ".legacy-wine-about-it"
             legacy_root.mkdir()
 
             split_a = grind_root / "Sample Podcast (2024)"
