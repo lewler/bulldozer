@@ -1,12 +1,12 @@
-Pillow
-yaspin
-requests
-mutagen
-titlecase
-python-dateutil
-pyyaml
-pillow
-pillow-avif-plugin
-jinja2
-beautifulsoup4
-tinydb
+# Pinned so installs are reproducible; Dependabot proposes the updates.
+beautifulsoup4==4.15.0
+jinja2==3.1.6
+mutagen==1.48.1
+pillow==13.0.0
+pillow-avif-plugin==1.6.0
+python-dateutil==4.0.0
+pyyaml==6.0.5
+requests==2.34.2
+tinydb==4.9.0
+titlecase==2.4.1
+yaspin==3.5.1

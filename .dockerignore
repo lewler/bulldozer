@@ -1,0 +1,17 @@
+# Keep local secrets, state and history out of the image.
+.git
+.github
+.gitignore
+.dockerignore
+config.yaml
+podcasts.db
+podchaser-auth.json
+data/
+logs/
+*.txt
+!requirements.txt
+.venv/
+**/__pycache__/
+.pytest_cache/
+.omc/
+tests/

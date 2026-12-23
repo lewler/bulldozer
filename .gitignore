@@ -6,3 +6,4 @@ UNW.txt
 logs/
 __pycache__/
 .venv/
+podchaser-auth.json
