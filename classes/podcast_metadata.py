@@ -11,6 +11,7 @@ from mutagen import File as MutagenFile
 
 from .utils import log, archive_metadata, open_file_case_insensitive, find_case_insensitive_files
 from .utils import copy_file, ask_yes_no, is_interactive_terminal
+from .public_http import fetch_public_url, new_public_session
 from .data_formatter import DataFormatter
 from .apis.podchaser import Podchaser
 from .apis.podcastindex import Podcastindex
@@ -22,6 +23,7 @@ ITUNES_NAMESPACES = {"itunes": "http://www.itunes.com/dtds/podcast-1.0.dtd"}
 # _score_title_match: 3 and up means the titles are equal or one contains the
 # other. 1-2 means they only share some words ("The Bill Show" vs "The Obscure
 # Show"), which is not a match.
+MAX_FEED_BYTES = 50 * 1024 * 1024
 MIN_TITLE_MATCH_SCORE = 3
 
 class PodcastMetadata:
@@ -408,16 +410,14 @@ class PodcastMetadata:
         return normalized
 
     def _load_rss_channel_metadata(self, feed_url):
-        try:
-            response = requests.get(feed_url, timeout=15)
-        except requests.RequestException as error:
-            log(f"RSS metadata fetch failed for {feed_url}: {error}", "debug")
-            return None
-        if not response.ok:
+        # The feed URL comes from a directory lookup, not from the user.
+        fetched = fetch_public_url(new_public_session(), feed_url, MAX_FEED_BYTES, timeout=15)
+        if not fetched:
+            log(f"RSS metadata fetch failed for {feed_url}", "debug")
             return None
 
         try:
-            root = ET.fromstring(response.content)
+            root = ET.fromstring(fetched[0])
         except ET.ParseError as error:
             log(f"RSS metadata parse failed for {feed_url}: {error}", "debug")
             return None

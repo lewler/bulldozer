@@ -162,7 +162,7 @@ class PublicFetchTest(unittest.TestCase):
     def resolve_to(self, mapping):
         def fake_getaddrinfo(host, port, **kwargs):
             return [(None, None, None, "", (mapping[host], port))]
-        return patch("classes.uploaders.unit3d_web.socket.getaddrinfo", side_effect=fake_getaddrinfo)
+        return patch("classes.public_http.socket.getaddrinfo", side_effect=fake_getaddrinfo)
 
     def test_private_and_non_http_urls_are_not_fetched(self):
         self.uploader.public_session.get = Mock()
@@ -193,6 +193,28 @@ class PublicFetchTest(unittest.TestCase):
         calls = self.uploader.public_session.get.call_args_list
         self.assertEqual(calls[1].args[0], "https://cdn.example/real/cover.jpg")
         self.assertTrue(all(call.kwargs["allow_redirects"] is False for call in calls))
+
+    def test_connection_that_landed_on_a_private_address_is_dropped(self):
+        rebound = self.response(200, body=b"secret", headers={"Content-Type": "image/jpeg"})
+        rebound.raw.connection.sock.getpeername.return_value = ("192.168.1.1", 80)
+        self.uploader.public_session.get = Mock(return_value=rebound)
+        with self.resolve_to({"cdn.example": "93.184.216.34"}):
+            self.assertIsNone(self.uploader._download_remote_image("http://cdn.example/cover.jpg", "cover"))
+        rebound.iter_content.assert_not_called()
+
+    def test_public_session_ignores_proxy_settings_from_the_environment(self):
+        self.assertFalse(self.uploader.public_session.trust_env)
+
+    def test_cover_image_from_a_feed_is_only_downloaded_from_public_addresses(self):
+        from classes.podcast_image import PodcastImage
+
+        image = PodcastImage.__new__(PodcastImage)
+        with tempfile.TemporaryDirectory() as temp_dir, self.resolve_to({"router.lan": "192.168.1.1"}), \
+            patch("classes.podcast_image.new_public_session") as session:
+            target = Path(temp_dir) / "cover.jpg"
+            self.assertFalse(image.download_image("http://router.lan/cover.jpg", target))
+            session.return_value.get.assert_not_called()
+            self.assertFalse(target.exists())
 
     def test_oversized_image_is_skipped(self):
         big = self.response(200, body=b"x" * 1024, headers={"Content-Type": "image/jpeg"})

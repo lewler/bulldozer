@@ -2,10 +2,8 @@ from __future__ import annotations
 
 import base64
 import http.cookiejar
-import ipaddress
 import json
 import re
-import socket
 import tempfile
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
@@ -16,6 +14,7 @@ import requests
 from bs4 import BeautifulSoup
 from PIL import Image, ImageFilter, ImageOps
 
+from ..public_http import fetch_public_url, new_public_session
 from ..split_run_state import remember_upload_prompt_defaults
 from ..torrent_file import is_torrent_data
 from ..upload_context import ReleaseProfile, UploadContextBuilder
@@ -25,7 +24,6 @@ from ..utils import ask_yes_no, ask_yes_no_default, choose_option, log, take_inp
 MAX_UPLOAD_BYTES = 950_000
 MAX_REMOTE_IMAGE_BYTES = 25 * 1024 * 1024
 MAX_REMOTE_PAGE_BYTES = 5 * 1024 * 1024
-MAX_PUBLIC_REDIRECTS = 5
 UPLOAD_SAFETY_MARGIN_BYTES = 25_000
 DEFAULT_COVER_SIZE = (600, 600)
 DEFAULT_BANNER_SIZE = (1280, 720)
@@ -84,8 +82,7 @@ class Unit3DWebUploader:
         self.session.headers.update({"User-Agent": self.user_agent})
         # Image and page URLs come from feeds and metadata, not from the tracker.
         # They are fetched without the tracker's cookies and only from public hosts.
-        self.public_session = requests.Session()
-        self.public_session.headers.update({"User-Agent": self.user_agent})
+        self.public_session = new_public_session(self.user_agent)
         self._temp_dir = tempfile.TemporaryDirectory(prefix="bulldozer-upload-")
         self.temp_dir = Path(self._temp_dir.name)
         self.release_profile = None
@@ -645,40 +642,12 @@ class Unit3DWebUploader:
 
     def _fetch_public_url(self, url, max_bytes):
         """
-        Fetch a third-party URL taken from a feed or from metadata.
-
-        Such a URL is not trusted: it may point at the local network or redirect
-        there. Every hop must be plain http(s) to a public address, the tracker
-        session's cookies are not used, and the body size is capped.
+        Fetch a third-party URL taken from a feed or from metadata: public
+        addresses only, without the tracker session's cookies, size capped.
 
         :return: Tuple of (content bytes, Content-Type header, final URL), or None.
         """
-        current_url = str(url)
-        for _ in range(MAX_PUBLIC_REDIRECTS + 1):
-            if not is_public_http_url(current_url):
-                log(f"Not fetching {current_url}: not a public http(s) address", "warning")
-                return None
-            try:
-                with self.public_session.get(current_url, timeout=self.timeout, allow_redirects=False, stream=True) as response:
-                    if response.is_redirect or response.is_permanent_redirect:
-                        location = response.headers.get("Location")
-                        if not location:
-                            return None
-                        current_url = urljoin(current_url, location)
-                        continue
-                    if not response.ok:
-                        return None
-                    content = bytearray()
-                    for chunk in response.iter_content(chunk_size=65536):
-                        content.extend(chunk)
-                        if len(content) > max_bytes:
-                            log(f"Skipping {current_url}: larger than {max_bytes} bytes", "warning")
-                            return None
-                    return bytes(content), response.headers.get("Content-Type"), current_url
-            except requests.RequestException:
-                return None
-        log(f"Not fetching {url}: too many redirects", "warning")
-        return None
+        return fetch_public_url(self.public_session, url, max_bytes, timeout=self.timeout)
 
     def _download_remote_image(self, image_url, prefix):
         if not image_url:
@@ -872,22 +841,6 @@ def extract_upload_form_action(base_url, html):
                     )
                 return submit_url
     return None
-
-
-def is_public_http_url(url):
-    """
-    Whether a URL is plain http(s) and its host resolves only to public addresses.
-    """
-    parsed = urlparse(str(url))
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return False
-    try:
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        resolved = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
-    except (socket.gaierror, UnicodeError, ValueError):
-        return False
-    addresses = {info[4][0] for info in resolved}
-    return bool(addresses) and all(ipaddress.ip_address(address.split("%")[0]).is_global for address in addresses)
 
 
 def page_has_upload_form(html):
