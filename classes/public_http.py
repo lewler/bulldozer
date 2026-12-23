@@ -10,22 +10,14 @@ import socket
 from urllib.parse import urljoin, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import NewConnectionError
 
 from .utils import log
 
 MAX_PUBLIC_REDIRECTS = 5
-
-
-def new_public_session(user_agent=None):
-    """
-    A session for third-party URLs: no cookies of ours, and no proxy from the
-    environment (a proxy would resolve the host name again, unchecked).
-    """
-    session = requests.Session()
-    session.trust_env = False
-    if user_agent:
-        session.headers.update({"User-Agent": user_agent})
-    return session
 
 
 def _is_public_address(address):
@@ -35,12 +27,77 @@ def _is_public_address(address):
         return False
 
 
+class _PublicOnlyMixin:
+    """
+    Refuses the connection unless the socket really reached a public address.
+
+    The host name is checked before a request is made, but a hostile DNS server
+    can answer differently when the connection is opened. Checking the connected
+    socket, before any request bytes are sent, closes that gap.
+    """
+
+    def _new_conn(self):
+        sock = super()._new_conn()
+        try:
+            public = _is_public_address(sock.getpeername()[0])
+        except (OSError, IndexError, TypeError):
+            public = False
+        if not public:
+            sock.close()
+            raise NewConnectionError(self, "refusing to connect to a non-public address")
+        return sock
+
+
+class _PublicHTTPConnection(_PublicOnlyMixin, HTTPConnection):
+    pass
+
+
+class _PublicHTTPSConnection(_PublicOnlyMixin, HTTPSConnection):
+    pass
+
+
+class _PublicHTTPPool(HTTPConnectionPool):
+    ConnectionCls = _PublicHTTPConnection
+
+
+class _PublicHTTPSPool(HTTPSConnectionPool):
+    ConnectionCls = _PublicHTTPSConnection
+
+
+class _PublicOnlyAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {"http": _PublicHTTPPool, "https": _PublicHTTPSPool}
+
+
+def new_public_session(user_agent=None):
+    """
+    A session for third-party URLs: no cookies of ours, no proxy from the
+    environment (a proxy would resolve the host name again, unchecked), and
+    connections to public addresses only.
+    """
+    session = requests.Session()
+    session.trust_env = False
+    session.mount("http://", _PublicOnlyAdapter())
+    session.mount("https://", _PublicOnlyAdapter())
+    if user_agent:
+        session.headers.update({"User-Agent": user_agent})
+    return session
+
+
 def is_public_http_url(url):
     """
     Whether a URL is plain http(s) and its host resolves only to public addresses.
     """
-    parsed = urlparse(str(url))
+    url = str(url)
+    # Characters that URL parsers disagree about: what is checked here must be
+    # the host the HTTP client will connect to.
+    if "\\" in url or any(character.isspace() or ord(character) < 0x20 or ord(character) == 0x7F for character in url):
+        return False
+    parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
         return False
     try:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -49,27 +106,6 @@ def is_public_http_url(url):
         return False
     addresses = {info[4][0] for info in resolved}
     return bool(addresses) and all(_is_public_address(address) for address in addresses)
-
-
-def _connected_to_public_address(response):
-    """
-    Check the address the response actually came from. The name was checked
-    before connecting, but a hostile DNS server can answer differently the
-    second time; nothing from a non-public peer is read or returned.
-
-    When the peer cannot be determined (the connection was already handed
-    back), the earlier name check stands.
-    """
-    raw = getattr(response, "raw", None)
-    connection = getattr(raw, "connection", None) or getattr(raw, "_connection", None)
-    sock = getattr(connection, "sock", None)
-    try:
-        peer = sock.getpeername()[0] if sock is not None else None
-    except (OSError, AttributeError, TypeError, IndexError):
-        peer = None
-    if not isinstance(peer, str):
-        return True
-    return _is_public_address(peer)
 
 
 def fetch_public_url(session, url, max_bytes, timeout=30):
@@ -85,9 +121,6 @@ def fetch_public_url(session, url, max_bytes, timeout=30):
             return None
         try:
             with session.get(current_url, timeout=timeout, allow_redirects=False, stream=True) as response:
-                if not _connected_to_public_address(response):
-                    log(f"Not fetching {current_url}: it connected to a non-public address", "warning")
-                    return None
                 if response.is_redirect or response.is_permanent_redirect:
                     location = response.headers.get("Location")
                     if not location:

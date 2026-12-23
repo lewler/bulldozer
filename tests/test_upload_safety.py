@@ -166,10 +166,13 @@ class PublicFetchTest(unittest.TestCase):
 
     def test_private_and_non_http_urls_are_not_fetched(self):
         self.uploader.public_session.get = Mock()
-        hosts = {"router.lan": "192.168.1.1", "metadata.internal": "169.254.169.254", "localhost": "127.0.0.1"}
+        hosts = {"router.lan": "192.168.1.1", "metadata.internal": "169.254.169.254", "localhost": "127.0.0.1",
+                 "cdn.example": "93.184.216.34"}
         with self.resolve_to(hosts):
             for url in ("http://router.lan/cover.jpg", "http://metadata.internal/latest", "http://localhost:8080/x",
-                        "file:///etc/passwd", "ftp://example.org/cover.jpg"):
+                        "file:///etc/passwd", "ftp://example.org/cover.jpg",
+                        "http://cdn.example\\@localhost/x", "http://user:pw@cdn.example/x", "http://cdn.example/a b",
+                        "http://cdn.example/\tx"):
                 self.assertIsNone(self.uploader._download_remote_image(url, "cover"), url)
                 self.assertEqual(self.uploader._extract_page_image_candidates(url), [], url)
         self.uploader.public_session.get.assert_not_called()
@@ -194,13 +197,38 @@ class PublicFetchTest(unittest.TestCase):
         self.assertEqual(calls[1].args[0], "https://cdn.example/real/cover.jpg")
         self.assertTrue(all(call.kwargs["allow_redirects"] is False for call in calls))
 
-    def test_connection_that_landed_on_a_private_address_is_dropped(self):
-        rebound = self.response(200, body=b"secret", headers={"Content-Type": "image/jpeg"})
-        rebound.raw.connection.sock.getpeername.return_value = ("192.168.1.1", 80)
-        self.uploader.public_session.get = Mock(return_value=rebound)
-        with self.resolve_to({"cdn.example": "93.184.216.34"}):
-            self.assertIsNone(self.uploader._download_remote_image("http://cdn.example/cover.jpg", "cover"))
-        rebound.iter_content.assert_not_called()
+    def test_connection_that_lands_on_a_private_address_is_refused_before_any_request(self):
+        import socket
+        import threading
+
+        from classes.public_http import new_public_session
+
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        self.addCleanup(server.close)
+        received = []
+
+        def serve():
+            try:
+                connection, _ = server.accept()
+                connection.settimeout(2)
+                try:
+                    received.append(connection.recv(1024))
+                except OSError:
+                    received.append(b"")
+                connection.close()
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        # The name check is bypassed here, as a DNS answer that changed in between would do.
+        with self.assertRaises(requests.ConnectionError):
+            new_public_session().get(f"http://127.0.0.1:{server.getsockname()[1]}/secret", timeout=5)
+        thread.join(5)
+
+        self.assertEqual(received, [b""], "no request bytes reach the non-public host")
 
     def test_public_session_ignores_proxy_settings_from_the_environment(self):
         self.assertFalse(self.uploader.public_session.trust_env)
