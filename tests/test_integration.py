@@ -90,6 +90,7 @@ class BulldozerRunTest(unittest.TestCase):
                 "rename_folder": False,
                 "include_mediainfo": False,
                 "split": False,
+                "file_naming": "date_first",
             }
         )
         config["itunes"] = {"active": False}
@@ -200,6 +201,26 @@ class BulldozerRunTest(unittest.TestCase):
         torrent = self.library / "Test Show.torrent"
         self.assertTrue(torrent_matches_folder(torrent, folder))
         self.assertEqual(len(self.mktorrent_calls), 1)
+
+    def test_default_naming_keeps_the_podcast_name_in_front(self):
+        folder = self.make_show()
+        config = self.make_config(split="yearly")
+        del config["file_naming"]  # what a config written for 0.7.4 looks like
+
+        self.run_bulldozer(config, folder)
+
+        self.assertEqual(
+            self.audio_names(self.library),
+            [
+                "Test Show - 2025-03-01 The 100 Best Phase 2 Route 66.mp3",
+                "Test Show - 2025-06-01 Episode 5 - Interview Part 1.mp3",
+                "Test Show - 2025-06-01 Episode 6 - Interview Part 2.mp3",
+                "Test Show - 2026-02-01 New Year $100 Special.mp3",
+            ],
+        )
+        self.assertTrue(
+            torrent_matches_folder(self.library / "Test Show (2025).torrent", self.library / "Test Show (2025)")
+        )
 
     def test_rerun_reuses_the_torrent_until_the_files_change(self):
         folder = self.make_show()

@@ -171,9 +171,16 @@ podnews:
   active: false # Whether to use the Podnews scraper
   url: https://podnews.net/search?q= # The Podnews Search URL
 
+## Episode file names
+# classic:    "Podcast Name - 2018-11-30 Title.mp3" (as in 0.7.4 and earlier)
+# date_first: "2018-11-30 Title.mp3", with "Ep. NN - " added only when several
+#             episodes share a date. Folders organized with the classic names
+#             are renamed to this style when Bulldozer processes them again.
+file_naming: classic
+
 ## podcast-dl Settings
 podcast_dl:
-  episode_template: '{{release_year}}-{{release_month}}-{{release_day}} {{title}}' # The template for the episode name
+  episode_template: null # The template for the episode name. Leave empty to follow file_naming
   threads: 4 # Number of threads to use for downloading
 
 ## Various settings
@@ -314,10 +321,10 @@ date_format_long: '%B %d %Y'
 # The pattern to match the episode file
 ep_nr_at_end_file_pattern: '^(.* - )(\d{4}-\d{2}-\d{2}) (.*?)( - )((Ep\.?|Episode|E)?\s*(\d+))(\.\w+)$'
 
-# The pattern to match the episode file with a number
-numbered_episode_pattern: '^(\d{4}-\d{2}-\d{2})\s+(Ep\.?|Episode|E|Part)\s*(\d+)\s*-\s*(.*)(\.\w+)$'
+# The pattern to match the episode file with a number. Leave empty to follow file_naming
+numbered_episode_pattern: null
 
-# The pattern to match the episode file without a number
+# The pattern to match the episode file without a number (not used at the moment)
 unnumbered_episode_pattern: '^(\d{4}-\d{2}-\d{2})\s+(.*)(\.\w+)$'
 
 # When renaming files, anything matching these patterns will be uppercase
@@ -361,8 +368,9 @@ episode_pattern: '(Ep\.?|Episode|E|Part)(\s*)(\d+)'
 # the pattern to match date strings
 date_pattern: '\b(\d{4}-\d{2}-\d{2})\b'
 
-# How to prefix the episode number if dates are conflicting
-conflicing_dates_replacement: '{date} Ep. {episode} - {title}'
+# How to prefix the episode number if dates are conflicting. Leave empty to follow file_naming.
+# Placeholders: {prefix} (podcast name), {date}, {episode}, {title} (same as {suffix})
+conflicing_dates_replacement: null
 
 # Gets a clean name from the folder name
 clean_name: '^(.*?)(?=\()'

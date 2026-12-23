@@ -136,15 +136,15 @@ Notes:
 - If a saved yearly split state exists but some year folders are missing from the staging root, Bulldozer now detects that mismatch up front and offers to rebuild the missing yearly folders from the source folder instead of silently queuing only the one remaining year.
 - qBittorrent presence checks now use the torrent infohash, so reruns can tell you when a tracker torrent is already in the client instead of blindly reinjecting it.
 - The Unwalled title helper now formats current incomplete same-year slices as `YYYY Month - Month YYYY`, for example `Wine About It [2026 January - March 2026/M4A - 192kbps]`.
-- Audio filename normalization now prefers sortable date-first names with no brackets, for example `2018-11-30 JIBO IS DEAD!!.mp3` or `2018-12-21 Ep. 01 - Bent iPad Pros.mp3`, which aligns better with Unwalled's broadcast-order sorting expectations.
-- A leading episode marker (`Ep. 07 - Title`, `Episode 5: Title`) is dropped when the date is unique and kept as `Ep. NN - ` when several episodes share the broadcast date. Words and numbers inside the title itself (`Part 2`, `Episode 1 Review`) are left alone, and the podcast name is only removed when it is a separate prefix or suffix (`Show - Title`).
+- Episode files keep the `Podcast Name - 2018-11-30 Title.mp3` names by default. Set `file_naming: date_first` for sortable names without the podcast name, for example `2018-11-30 JIBO IS DEAD!!.mp3` or `2018-12-21 Ep. 01 - Bent iPad Pros.mp3`, which matches Unwalled's broadcast-order sorting. With that setting, folders organized with the default names are renamed when Bulldozer processes them again, which changes the file names inside their existing torrents.
+- With `file_naming: date_first`: a leading episode marker (`Ep. 07 - Title`, `Episode 5: Title`) is dropped when the date is unique and kept as `Ep. NN - ` when several episodes share the broadcast date. Words and numbers inside the title itself (`Part 2`, `Episode 1 Review`) are left alone, and the podcast name is only removed when it is a separate prefix or suffix (`Show - Title`).
 - A rename never replaces another file: if two episodes would end up with the same name, the second keeps its current name and a warning is shown.
 
 ## Upgrading
 
 ### Upgrading to 0.7.5
 
-- Episode files are now named `YYYY-MM-DD Title.ext` instead of `Podcast Name - YYYY-MM-DD Title.ext`. This also applies when you rerun Bulldozer on a folder it organized with an older version, which changes the file names inside existing torrents. To keep the old style for new downloads set `podcast_dl.episode_template` back to `'{{podcast_title}} - {{release_year}}-{{release_month}}-{{release_day}} {{title}}'`.
+- Episode file names are unchanged by default. The new date-first names (`YYYY-MM-DD Title.ext`) are opt-in through `file_naming: date_first`. `podcast_dl.episode_template`, `numbered_episode_pattern` and `conflicing_dates_replacement` can now be left empty to follow that setting; values you already have in `config.yaml` keep working.
 - The duplicate check now only runs when `dupecheck: true` is set. Before, it ran whenever `api_key` and `dupecheck_url` were filled in.
 - `requirements.txt` is pinned. Run `pip install -r requirements.txt` after pulling.
 - Declining to continue after the duplicate check no longer deletes a local folder you pointed Bulldozer at; only its own download folder is removed.

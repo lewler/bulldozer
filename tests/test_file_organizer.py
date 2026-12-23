@@ -1,3 +1,4 @@
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -80,7 +81,7 @@ class FileOrganizerSortableFilenameTest(unittest.TestCase):
     def test_assign_episode_numbers_from_rss_uses_plain_date_prefix_without_brackets(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             podcast = self.make_podcast(temp_dir, rss_titles=["Bent iPad Pros"])
-            organizer = FileOrganizer(podcast, {"trailer_patterns": ["trailer"]})
+            organizer = FileOrganizer(podcast, {"trailer_patterns": ["trailer"], "file_naming": "date_first"})
             file_path = podcast.folder_path / "Bent iPad Pros - The WAN Show Dec 21 2018.mp3"
             file_path.write_text("episode")
 
@@ -506,6 +507,64 @@ class FileOrganizerRenameSafetyTest(unittest.TestCase):
             organizer.assign_episode_numbers_from_rss({"2026-01-02": [file_path]})
 
             self.assertTrue((folder / "Show - 2026-01-02 Ep. 1 - Hello World.mp3").exists())
+
+
+class FileNamingStyleTest(unittest.TestCase):
+    def make_organizer(self, temp_dir, config=None):
+        folder = Path(temp_dir) / "Show"
+        folder.mkdir()
+        podcast = SimpleNamespace(
+            folder_path=folder,
+            name="Show",
+            analyzer=SimpleNamespace(update_file_path=Mock(), file_dates={}, original_files={}),
+            rss=SimpleNamespace(get_episodes=Mock(return_value=["Hello World", "Second Part"])),
+        )
+        return FileOrganizer(podcast, config or {}), folder
+
+    def renamed(self, organizer, folder, filename, date):
+        file_path = folder / filename
+        file_path.write_text(filename)
+        pattern = re.compile(r'^(.* - )(\d{4}-\d{2}-\d{2}) (.*?)( - )((Ep\.?|Episode|E)?\s*(\d+))(\.\w+)$')
+        return organizer.rename_file(file_path, pattern, date).name
+
+    def test_default_style_keeps_the_podcast_name_in_front(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            organizer, folder = self.make_organizer(temp_dir)
+            name = "Show - 2026-01-02 Hello World.mp3"
+            self.assertEqual(self.renamed(organizer, folder, name, "2026-01-02"), name)
+
+    def test_date_first_style_is_opt_in(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            organizer, folder = self.make_organizer(temp_dir, {"file_naming": "date_first"})
+            self.assertEqual(
+                self.renamed(organizer, folder, "Show - 2026-01-02 Hello World.mp3", "2026-01-02"),
+                "2026-01-02 Hello World.mp3",
+            )
+
+    def test_default_style_numbers_same_day_episodes_the_0_7_4_way(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            organizer, folder = self.make_organizer(temp_dir)
+            files = [folder / "Show - 2026-01-02 Hello World.mp3", folder / "Show - 2026-01-02 Second Part.mp3"]
+            for file_path in files:
+                file_path.write_text("episode")
+
+            organizer.assign_episode_numbers_from_rss({"2026-01-02": files})
+
+            self.assertEqual(
+                sorted(path.name for path in folder.iterdir()),
+                ["Show - 2026-01-02 Ep. 1 - Second Part.mp3", "Show - 2026-01-02 Ep. 2 - Hello World.mp3"],
+            )
+
+    def test_settings_follow_the_style_unless_set_explicitly(self):
+        from classes.utils import get_naming_setting
+
+        self.assertTrue(get_naming_setting({}, "episode_template").startswith("{{podcast_title}} - "))
+        self.assertTrue(get_naming_setting({"file_naming": "date_first"}, "episode_template").startswith("{{release_year}}"))
+        self.assertTrue(
+            get_naming_setting({"podcast_dl": {"episode_template": None}}, "episode_template").startswith("{{podcast_title}}")
+        )
+        self.assertEqual(get_naming_setting({"podcast_dl": {"episode_template": "{{title}}"}}, "episode_template"), "{{title}}")
+        self.assertTrue(get_naming_setting({"file_naming": "nonsense"}, "episode_template").startswith("{{podcast_title}}"))
 
 
 if __name__ == "__main__":

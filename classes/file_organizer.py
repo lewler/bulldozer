@@ -8,7 +8,7 @@ from mutagen.easyid3 import EasyID3
 from mutagen.id3 import ID3NoHeaderError
 from mutagen.mp4 import MP4
 from .file_analyzer import extract_date_from_filename_text
-from .utils import spinner, titlecase_filename, announce, log, perform_replacements
+from .utils import spinner, titlecase_filename, announce, log, perform_replacements, get_naming_setting, get_naming_style
 from .utils import format_last_date, ask_yes_no, take_input, normalize_string, reset_yes_to_all
 from .utils import choose_option, is_interactive_terminal
 from .split_run_state import record_folder_rename
@@ -63,6 +63,13 @@ class FileOrganizer:
         self.podcast = podcast
         self.config = config
         self.unwanted_files = self.config.get('unwanted_files', [])
+
+    def date_first_naming(self):
+        """
+        Whether files are named "2018-11-30 Title.mp3" ('file_naming: date_first')
+        rather than "Podcast Name - 2018-11-30 Title.mp3" (the default).
+        """
+        return get_naming_style(self.config) == "date_first"
 
     def episode_pattern(self):
         """
@@ -155,6 +162,8 @@ class FileOrganizer:
         file_path = safe_rename(file_path, new_path)
 
         file_path = self.fix_episode_numbering(file_path, ep_nr_at_end_file_pattern)
+        if not self.date_first_naming():
+            return file_path
         return self.apply_sortable_audio_filename(file_path, file_date)
 
     def apply_sortable_audio_filename(self, file_path, file_date=None):
@@ -421,7 +430,7 @@ class FileOrganizer:
         """
         episode_titles = self.podcast.rss.get_episodes()
         episode_titles.reverse()
-        filename_format = self.config.get('conflicing_dates_replacement', '{date} Ep. {episode} - {title}')
+        filename_format = get_naming_setting(self.config, 'conflicing_dates_replacement')
         has_trailer = False
         trailer_patterns = self.config.get('trailer_patterns', [])
         trailer_regex = re.compile('|'.join([re.escape(pattern) for pattern in trailer_patterns]), re.IGNORECASE)
@@ -443,13 +452,17 @@ class FileOrganizer:
                     if normalized_title in normalized_filename:
                         padded_episode = str(episode_number).zfill(num_digits)
 
-                        clean_title = self.clean_sortable_title(file_path, date)
-                        # prefix/suffix keep configs written for the pre-0.7.5 format working
+                        if self.date_first_naming():
+                            prefix = getattr(self.podcast, "name", "")
+                            clean_title = self.clean_sortable_title(file_path, date)
+                        else:
+                            prefix, clean_title = self.split_classic_name(file_path, date)
+                        # Every placeholder is offered, so a format written for either style works.
                         new_filename = filename_format.format(
                             date=date,
                             episode=padded_episode,
                             title=clean_title,
-                            prefix=getattr(self.podcast, "name", ""),
+                            prefix=prefix,
                             suffix=clean_title,
                         ) + file_path.suffix
                         new_path = safe_rename(file_path, file_path.with_name(new_filename))
@@ -457,6 +470,18 @@ class FileOrganizer:
                             log(f"Renamed '{file_path}' to '{new_path}'", "debug")
                             self.podcast.analyzer.update_file_path(file_path, new_path)
                         break
+
+    def split_classic_name(self, file_path, date):
+        """
+        Split "Podcast Name - 2018-11-30 Title.mp3" into ("Podcast Name", "Title").
+        A name without that shape gets the podcast's name as its prefix.
+        """
+        stem = Path(file_path).stem
+        match = re.match(rf'^(.*?)\s+-\s+{re.escape(str(date))}\s+(.*)$', stem)
+        if match:
+            return match.group(1).strip(), match.group(2).strip()
+        title = re.sub(rf'\s*\b{re.escape(str(date))}\b\s*', ' ', stem).strip(' -')
+        return getattr(self.podcast, "name", ""), title or stem
 
     def check_numbering(self):
         """
@@ -467,13 +492,7 @@ class FileOrganizer:
         conflicting_episodes = self.find_files_without_episode_numbers()
         if conflicting_episodes:
             self.assign_episode_numbers_from_rss(conflicting_episodes)
-        pattern = re.compile(
-            self.config.get(
-                'numbered_episode_pattern',
-                r'^(\d{4}-\d{2}-\d{2})\s+(Ep\.?|Episode|E|Part)\s*(\d+)\s*-\s*(.*)(\.\w+)$',
-            ),
-            re.IGNORECASE,
-        )
+        pattern = re.compile(get_naming_setting(self.config, 'numbered_episode_pattern'), re.IGNORECASE)
     
         files = list(Path(self.podcast.folder_path).rglob('*'))
         has_episode_number = any(pattern.match(f.name) for f in files)
@@ -489,8 +508,12 @@ class FileOrganizer:
                         if not date_part:
                             log(f"Could not determine date for '{f.name}', skipping manual numbering rename", "warning")
                             continue
-                        title = self.clean_sortable_title(f, date_part)
-                        new_filename = f"{date_part} Ep. {episode_number} - {title}{f.suffix}"
+                        if self.date_first_naming():
+                            title = self.clean_sortable_title(f, date_part)
+                            new_filename = f"{date_part} Ep. {episode_number} - {title}{f.suffix}"
+                        else:
+                            prefix, title = self.split_classic_name(f, date_part)
+                            new_filename = f"{prefix} - {date_part} {episode_number}. {title}{f.suffix}"
                         new_filepath = safe_rename(f, f.with_name(new_filename))
                         if new_filepath != f:
                             self.podcast.analyzer.update_file_path(f, new_filepath)

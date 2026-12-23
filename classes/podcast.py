@@ -8,7 +8,7 @@ from .dupe_checker import DupeChecker
 from .rss import Rss
 from .podcast_image import PodcastImage
 from .podcast_metadata import PodcastMetadata
-from .utils import log, run_command, announce, spinner, get_metadata_directory, convert_paths_to_strings
+from .utils import log, run_command, announce, spinner, get_metadata_directory, convert_paths_to_strings, get_naming_setting
 from .database import Database
 
 class Podcast:
@@ -77,7 +77,7 @@ class Podcast:
         self.check_for_duplicates()
         log(f"Duplicate check completed, proceeding with download", "info")
 
-        episode_template = self.config.get("podcast_dl", {}).get('episode_template', "{{release_year}}-{{release_month}}-{{release_day}} {{title}}")
+        episode_template = get_naming_setting(self.config, 'episode_template')
         threads = threads_override if threads_override is not None else self.config.get("podcast_dl", {}).get("threads", 1)
         log(f"Using episode template: {episode_template}", "info")
         log(f"Using {threads} thread(s) for download", "info")

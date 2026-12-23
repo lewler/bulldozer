@@ -783,6 +783,47 @@ def fix_folder_name(name):
     new_name = perform_replacements(name, config.get('title_replacements', [])).strip()
     return titlecase(new_name, callback=lambda word, **kwargs: special_capitalization(word, config, None, **kwargs))
 
+NAMING_STYLES = {
+    # "Podcast Name - 2018-11-30 Title.mp3" (0.7.4 and earlier)
+    "classic": {
+        "episode_template": "{{podcast_title}} - {{release_year}}-{{release_month}}-{{release_day}} {{title}}",
+        "numbered_episode_pattern": r"^(.* - )(\d{4}-\d{2}-\d{2}) (\d+)\. (.*)(\.\w+)",
+        "conflicing_dates_replacement": "{prefix} - {date} Ep. {episode} - {suffix}",
+    },
+    # "2018-11-30 Title.mp3"
+    "date_first": {
+        "episode_template": "{{release_year}}-{{release_month}}-{{release_day}} {{title}}",
+        "numbered_episode_pattern": r"^(\d{4}-\d{2}-\d{2})\s+(Ep\.?|Episode|E|Part)\s*(\d+)\s*-\s*(.*)(\.\w+)$",
+        "conflicing_dates_replacement": "{date} Ep. {episode} - {title}",
+    },
+}
+DEFAULT_NAMING_STYLE = "classic"
+
+
+def get_naming_style(config):
+    """
+    The configured episode file naming style ('file_naming').
+    """
+    style = str((config or {}).get("file_naming") or DEFAULT_NAMING_STYLE).strip().lower()
+    if style not in NAMING_STYLES:
+        log(f"Unknown file_naming '{style}', using '{DEFAULT_NAMING_STYLE}'", "warning")
+        return DEFAULT_NAMING_STYLE
+    return style
+
+
+def get_naming_setting(config, key):
+    """
+    A setting whose default depends on the naming style. A value set in the
+    config wins; when it is left empty the style's own value is used.
+    """
+    config = config or {}
+    if key == "episode_template":
+        configured = (config.get("podcast_dl") or {}).get(key)
+    else:
+        configured = config.get(key)
+    return configured or NAMING_STYLES[get_naming_style(config)][key]
+
+
 def rename_folder(podcast, name, spin=None):
     new_folder_path = podcast.folder_path.parent / name
     if new_folder_path.exists():
