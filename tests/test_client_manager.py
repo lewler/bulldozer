@@ -64,7 +64,7 @@ class QBittorrentClientTest(unittest.TestCase):
                         "username": "admin",
                         "password": "secret",
                         "category": "podcasts",
-                        "tags": ["unwalled", "patreon"],
+                        "tags": ["podcasts", "patreon"],
                         "paused": False,
                         "skip_checking": False,
                     },
@@ -85,7 +85,7 @@ class QBittorrentClientTest(unittest.TestCase):
         self.assertEqual(add_call.kwargs["data"]["autoTMM"], "false")
         self.assertEqual(add_call.kwargs["data"]["contentLayout"], "Original")
         self.assertEqual(add_call.kwargs["data"]["category"], "podcasts")
-        self.assertEqual(add_call.kwargs["data"]["tags"], "unwalled,patreon")
+        self.assertEqual(add_call.kwargs["data"]["tags"], "podcasts,patreon")
         self.assertEqual(add_call.kwargs["data"]["paused"], "false")
         self.assertEqual(add_call.kwargs["data"]["skip_checking"], "false")
         self.assertIn("torrents", add_call.kwargs["files"])

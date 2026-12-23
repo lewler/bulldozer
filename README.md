@@ -142,6 +142,12 @@ Notes:
 
 ## Upgrading
 
+### Upgrading to 0.7.6
+
+- `upload.base_url` no longer has a default: set it to your tracker's address in `config.yaml` before uploading.
+- The default `upload.cookie_file` is now `data/cookies/tracker.txt`; a path set in your own `config.yaml` is unaffected.
+- The alternative name template was renamed to `name-unit3d`. If your config sets `name_template_file` to its old name, change it to `name-unit3d`.
+
 ### Upgrading to 0.7.5
 
 - Episode file names are unchanged by default. The new date-first names (`YYYY-MM-DD Title.ext`) are opt-in through `file_naming: date_first`. `podcast_dl.episode_template`, `numbered_episode_pattern` and `conflicing_dates_replacement` can now be left empty to follow that setting; values you already have in `config.yaml` keep working.

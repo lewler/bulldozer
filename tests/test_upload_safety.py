@@ -137,6 +137,14 @@ class UploadSubmitTest(unittest.TestCase):
                 extract_upload_form_action("https://tracker.example", form.format(action=action))
 
 
+class TrackerConfigTest(unittest.TestCase):
+    def test_upload_without_a_configured_tracker_is_refused_clearly(self):
+        podcast = SimpleNamespace(name="Show", folder_path=Path("/tmp/Show"))
+        for upload_config in ({}, {"base_url": None}, {"base_url": ""}):
+            with self.assertRaisesRegex(ValueError, "upload.base_url"):
+                Unit3DWebUploader(podcast, {"upload": upload_config}, SimpleNamespace(name="Show"), Path("/tmp/Show.torrent"))
+
+
 class PublicFetchTest(unittest.TestCase):
     def setUp(self):
         temp_dir = tempfile.TemporaryDirectory()

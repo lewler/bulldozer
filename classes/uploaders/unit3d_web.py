@@ -72,7 +72,9 @@ class Unit3DWebUploader:
         self.config = config
         self.upload_context = upload_context
         self.upload_config = config.get("upload", {})
-        self.base_url = self.upload_config.get("base_url", "").rstrip("/")
+        self.base_url = str(self.upload_config.get("base_url") or "").rstrip("/")
+        if not self.base_url:
+            raise ValueError("No tracker is configured: set upload.base_url in config.yaml.")
         self.upload_page_urls = self._build_upload_page_urls()
         self.torrent_path = Path(torrent_path)
         self.timeout = self.upload_config.get("timeout", 60)
@@ -563,7 +565,7 @@ class Unit3DWebUploader:
         budget = MAX_UPLOAD_BYTES - total_fixed_bytes
         if budget <= 0:
             raise ValueError(
-                "The local torrent plus cover/NFO already exceed Unwalled's practical initial upload size budget. Increase piece size or shrink assets before uploading."
+                "The local torrent plus cover/NFO already exceed the tracker's practical initial upload size budget. Increase piece size or shrink assets before uploading."
             )
         return budget
 

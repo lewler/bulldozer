@@ -34,7 +34,7 @@ class Unit3DWebHelpersTest(unittest.TestCase):
                 "\n".join(
                     [
                         "# Netscape HTTP Cookie File",
-                        ".unwalled.cc\tTRUE\t/\tFALSE\t2147483647\tsession\tabc123",
+                        ".tracker.example\tTRUE\t/\tFALSE\t2147483647\tsession\tabc123",
                     ]
                 ),
                 encoding="utf-8",
@@ -46,7 +46,7 @@ class Unit3DWebHelpersTest(unittest.TestCase):
     def test_extract_csrf_and_select_options_from_fixture(self):
         html = (FIXTURES / "unit3d_upload_page.html").read_text(encoding="utf-8")
         self.assertEqual(extract_csrf_token(html), "csrf-token-123")
-        self.assertEqual(extract_upload_form_action("https://unwalled.cc", html), "https://unwalled.cc/torrents")
+        self.assertEqual(extract_upload_form_action("https://tracker.example", html), "https://tracker.example/torrents")
         self.assertEqual(parse_select_options(html, "category_id"), {"11": "Comedy", "12": "Science"})
         self.assertEqual(parse_select_options(html, "type_id"), {"21": "Free Audio", "22": "Patreon Audio"})
 
@@ -64,7 +64,7 @@ class Unit3DWebHelpersTest(unittest.TestCase):
 
     def test_extract_form_defaults_prefers_hidden_defaults_over_empty_text_inputs(self):
         html = """
-        <form action="https://unwalled.cc/torrents">
+        <form action="https://tracker.example/torrents">
           <input type="file" name="torrent" />
           <input type="hidden" name="_token" value="csrf-token-123" />
           <input type="hidden" name="stream" value="0" />
@@ -89,21 +89,21 @@ class Unit3DWebHelpersTest(unittest.TestCase):
 
     def test_extract_success_links_from_download_check_url(self):
         details_url, download_url = extract_success_links(
-            "https://unwalled.cc",
-            "https://unwalled.cc/download_check/321",
+            "https://tracker.example",
+            "https://tracker.example/download_check/321",
             "<html></html>",
         )
-        self.assertEqual(details_url, "https://unwalled.cc/torrents/321")
-        self.assertEqual(download_url, "https://unwalled.cc/torrents/download/321")
+        self.assertEqual(details_url, "https://tracker.example/torrents/321")
+        self.assertEqual(download_url, "https://tracker.example/torrents/download/321")
 
     def test_extract_success_links_prefers_download_link_in_html(self):
         details_url, download_url = extract_success_links(
-            "https://unwalled.cc",
-            "https://unwalled.cc/torrents/321",
+            "https://tracker.example",
+            "https://tracker.example/torrents/321",
             '<html><body><a href="/torrents/download/321">Download</a></body></html>',
         )
-        self.assertEqual(details_url, "https://unwalled.cc/torrents/321")
-        self.assertEqual(download_url, "https://unwalled.cc/torrents/download/321")
+        self.assertEqual(details_url, "https://tracker.example/torrents/321")
+        self.assertEqual(download_url, "https://tracker.example/torrents/download/321")
 
     def test_prepare_cover_image_outputs_square_jpeg(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -148,7 +148,7 @@ class Unit3DWebHelpersTest(unittest.TestCase):
                 self.assertEqual(image.format, "JPEG")
                 self.assertEqual(image.size, (1280, 720))
 
-    def test_build_payload_uses_unwalled_web_field_names(self):
+    def test_build_payload_uses_unit3d_web_field_names(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             podcast = SimpleNamespace(
                 name="Wine About It",
@@ -167,7 +167,7 @@ class Unit3DWebHelpersTest(unittest.TestCase):
             )
             config = {
                 "upload": {
-                    "base_url": "https://unwalled.cc",
+                    "base_url": "https://tracker.example",
                     "cookie_file": "cookies.txt",
                     "ask": False,
                 }
@@ -229,7 +229,7 @@ class Unit3DWebHelpersTest(unittest.TestCase):
             )
             config = {
                 "upload": {
-                    "base_url": "https://unwalled.cc",
+                    "base_url": "https://tracker.example",
                     "cookie_file": "cookies.txt",
                     "ask": False,
                     "include_mediainfo": False,
@@ -276,7 +276,7 @@ class Unit3DWebHelpersTest(unittest.TestCase):
             )
             config = {
                 "upload": {
-                    "base_url": "https://unwalled.cc",
+                    "base_url": "https://tracker.example",
                     "cookie_file": "cookies.txt",
                     "ask": False,
                 }
@@ -291,7 +291,7 @@ class Unit3DWebHelpersTest(unittest.TestCase):
             uploader.session.get = Mock(return_value=response)
             try:
                 with patch("classes.uploaders.unit3d_web.ask_yes_no", return_value=False) as ask_yes_no:
-                    returned_path = uploader._download_uploaded_torrent("https://unwalled.cc/torrents/download/1")
+                    returned_path = uploader._download_uploaded_torrent("https://tracker.example/torrents/download/1")
             finally:
                 uploader.cleanup()
 
@@ -311,7 +311,7 @@ class Unit3DWebHelpersTest(unittest.TestCase):
             upload_context = SimpleNamespace(source_label=None, name="Wine About It", raw_name="Wine About It")
             config = {
                 "upload": {
-                    "base_url": "https://unwalled.cc",
+                    "base_url": "https://tracker.example",
                     "cookie_file": "cookies.txt",
                     "ask": True,
                 },
@@ -362,7 +362,7 @@ class Unit3DWebHelpersTest(unittest.TestCase):
             upload_context = SimpleNamespace(source_label=None, name="Wine About It", raw_name="Wine About It")
             config = {
                 "upload": {
-                    "base_url": "https://unwalled.cc",
+                    "base_url": "https://tracker.example",
                     "cookie_file": "cookies.txt",
                     "ask": True,
                 },
@@ -406,7 +406,7 @@ class Unit3DWebHelpersTest(unittest.TestCase):
             upload_context = SimpleNamespace(source_label=None, name="Wine About It", raw_name="Wine About It")
             config = {
                 "upload": {
-                    "base_url": "https://unwalled.cc",
+                    "base_url": "https://tracker.example",
                     "cookie_file": "cookies.txt",
                     "ask": True,
                 },
