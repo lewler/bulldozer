@@ -45,6 +45,8 @@ class UploadContextBuilder:
 
     def build(self, check_files_only=False, release_profile=None):
         data = self._build_data(check_files_only)
+        if data is not None:
+            data["publish_feed_url"] = self.podcast.metadata.may_publish_feed_urls()
         source_label = None
         if release_profile and release_profile.source_label:
             source_label = release_profile.source_label
@@ -251,15 +253,20 @@ class UploadContextBuilder:
             metadata.get("itunesPageURL"),
             metadata.get("webUrl"),
             metadata.get("url"),
-            metadata.get("feedUrl"),
+            self.podcast.metadata.get_publishable_rss_feed(),
             external.get("podchaser", {}).get("webUrl"),
             external.get("podchaser", {}).get("url"),
             external.get("podcastindex", {}).get("link"),
-            external.get("podcastindex", {}).get("url"),
             external.get("podnews", {}).get("url"),
         ]
+        if self.podcast.metadata.may_publish_feed_urls():
+            # Podcast Index's "url" is the feed itself.
+            candidates.append(external.get("podcastindex", {}).get("url"))
+        feed_url = None if self.podcast.metadata.may_publish_feed_urls() else self.podcast.metadata.get_rss_feed()
         for candidate in candidates:
             if isinstance(candidate, str) and candidate.strip():
+                if feed_url and candidate.strip() == str(feed_url).strip():
+                    continue  # the feed listed under another key; it may carry a personal token
                 public_url = sanitize_public_source_url(candidate)
                 if public_url:
                     return public_url

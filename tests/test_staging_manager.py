@@ -44,7 +44,10 @@ class StagingManagerTest(unittest.TestCase):
             self.assertTrue(staged_episode.exists())
             self.assertTrue(staged_rss.exists())
             self.assertEqual((source / "episode1.m4a").stat().st_ino, staged_episode.stat().st_ino)
-            self.assertEqual((nested / "podcast.rss").stat().st_ino, staged_rss.stat().st_ino)
+            # Only audio shares an inode with the source. The RSS file is a copy,
+            # so censoring/editing the staged feed cannot rewrite the library's.
+            self.assertNotEqual((nested / "podcast.rss").stat().st_ino, staged_rss.stat().st_ino)
+            self.assertEqual(staged_rss.read_text(encoding="utf-8"), "<rss></rss>")
 
     def test_prepare_uses_default_hidden_staging_root_when_forced(self):
         with tempfile.TemporaryDirectory() as temp_dir:

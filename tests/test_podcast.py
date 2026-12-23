@@ -25,7 +25,7 @@ class PodcastCleanupTest(unittest.TestCase):
 
             self.assertTrue(folder_path.exists())
 
-    def test_cleanup_removes_staged_local_folder_input(self):
+    def test_cleanup_keeps_staged_local_folder_input(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             folder_path = Path(temp_dir) / "Podcast"
             folder_path.mkdir()
@@ -35,6 +35,18 @@ class PodcastCleanupTest(unittest.TestCase):
                 config={"_staging_runtime": {"active": True, "mode": "hardlink"}},
                 source_is_local_folder=True,
             )
+
+            with self.assertRaises(SystemExit):
+                podcast.cleanup_and_exit()
+
+            self.assertTrue(folder_path.exists())
+
+    def test_cleanup_removes_a_download_folder(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder_path = Path(temp_dir) / "download_temp"
+            folder_path.mkdir()
+
+            podcast = self.make_podcast(folder_path, config={}, source_is_local_folder=False)
 
             with self.assertRaises(SystemExit):
                 podcast.cleanup_and_exit()

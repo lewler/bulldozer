@@ -1,5 +1,6 @@
 # utils.py
 import subprocess
+import shlex
 import logging
 import yaml
 import re
@@ -19,6 +20,10 @@ from titlecase import titlecase
 from logging.handlers import RotatingFileHandler
 from .cache import Cache
 
+# Seconds to wait for a remote server before giving up (connect, and between bytes).
+# Without it a stalled tracker or API hangs the whole run.
+HTTP_TIMEOUT = 30
+
 # Global state to track if user selected "yes to all"
 _yes_to_all = False
 
@@ -30,28 +35,38 @@ def reset_yes_to_all():
     global _yes_to_all
     _yes_to_all = False
 
-def run_command(command, progress_description=None, track_progress=False, total_episodes=None):
+def run_command(command, progress_description=None, track_progress=False, total_episodes=None, secrets=()):
     """
-    Run a shell command and return the output.
+    Run a command and return the output.
 
-    :param command: The shell command to run.
+    The command is a list of arguments and is executed directly, never through a
+    shell: folder names and feed titles end up in it, and characters such as
+    $, ` or " in them must stay literal.
+
+    :param command: The program and its arguments, as a list.
     :param progress_description: The description to display during progress.
     :param track_progress: If True, track the progress of the command.
     :param total_episodes: The total number of episodes to track progress.
+    :param secrets: Argument values (e.g. an announce URL with a passkey) to keep out of the log.
 
     :return: The output of the command and the return code.
     """
+    command = [str(argument) for argument in command]
+    # Resolve the program ourselves so wrapper scripts (podcast-dl.cmd on Windows) are found.
+    command[0] = shutil.which(command[0]) or command[0]
     output = []
     episode_count = 0
     completed_episodes = set()  # Track unique episode numbers/completions to avoid double counting
-    log(f"Running command: {command}", "info")
+    secret_values = {str(secret) for secret in secrets if secret}
+    loggable_command = shlex.join("<redacted>" if argument in secret_values else argument for argument in command)
+    log(f"Running command: {loggable_command}", "info")
     if progress_description:
         log(f"Progress description: {progress_description}", "info")
     if track_progress and total_episodes:
         log(f"Tracking progress for {total_episodes} episodes", "info")
     try:
         with spinner(progress_description) as spin:
-            process = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             log(f"Command process started with PID: {process.pid}", "info")
             for line in iter(process.stdout.readline, b''):
                 if line:
@@ -649,7 +664,7 @@ def download_file(url, target_path):
     }
 
     try:
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
         response.raise_for_status()
         content = response.content
         encoding = (response.headers.get("Content-Encoding") or "").lower()
@@ -783,5 +798,7 @@ def rename_folder(podcast, name, spin=None):
 
     podcast.folder_path.rename(new_folder_path)
     log(f"Folder renamed to {new_folder_path}", "debug")
+    from .split_run_state import record_folder_rename  # imported here: that module imports this one
+    record_folder_rename(getattr(podcast, "config", None), podcast.folder_path, new_folder_path)
     podcast.folder_path = new_folder_path
     podcast.name = name

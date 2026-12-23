@@ -8,7 +8,7 @@ from urllib.parse import urljoin
 
 import requests
 
-from .utils import ask_yes_no
+from .utils import announce, ask_yes_no
 
 
 @dataclass
@@ -93,11 +93,27 @@ class QBittorrentClient:
         infohash = compute_v1_torrent_infohash(Path(torrent_path))
 
         save_path = self._determine_save_path()
+        skip_checking = self.skip_checking
+        local_parent = str(self.podcast.folder_path.parent)
+        if not _same_location(save_path, local_parent):
+            # Legitimate when qBittorrent sees the same data under another path
+            # (container volume mapping), wrong when the two are really different
+            # folders. Bulldozer cannot tell which, so the client verifies the data.
+            announce(
+                f"qBittorrent will look for '{self.podcast.folder_path.name}' in {save_path}, "
+                f"but Bulldozer prepared it in {local_parent}. Make sure both are the same location.",
+                "warning",
+            )
+            if skip_checking:
+                announce("Not skipping qBittorrent's recheck because the save path differs from the prepared folder.", "warning")
+                skip_checking = False
         data = {
             "savepath": save_path,
             "autoTMM": "false",
+            # qBittorrent 5 renamed "paused" to "stopped"; each version ignores the other.
             "paused": to_qbittorrent_bool(self.paused),
-            "skip_checking": to_qbittorrent_bool(self.skip_checking),
+            "stopped": to_qbittorrent_bool(self.paused),
+            "skip_checking": to_qbittorrent_bool(skip_checking),
             "contentLayout": "Original",
         }
         if self.category:
@@ -219,6 +235,13 @@ class QBittorrentClient:
             if env_value not in (None, ""):
                 return env_value
         return None
+
+
+def _same_location(first, second):
+    try:
+        return Path(first).resolve() == Path(second).resolve()
+    except OSError:
+        return str(first) == str(second)
 
 
 def normalize_tags(tags):

@@ -1,6 +1,7 @@
 # torrent_creator.py
+import os
 from pathlib import Path
-from .utils import run_command, log, ask_yes_no
+from .utils import run_command, log, ask_yes_no, announce
 
 class TorrentCreator:
     def __init__(self, podcast, announce_url, base_dir, tracker_source=None):
@@ -60,11 +61,26 @@ class TorrentCreator:
             if not replace_existing:
                 return torrent_file_path
             log(f"Replacing torrent file: {torrent_file_path}", level="debug")
-            torrent_file_path.unlink()
-        source_tag = ''
+        # mktorrent refuses to overwrite, so it writes next to the final file and
+        # the result is swapped in only once it exists. A failed run leaves any
+        # previous torrent in place.
+        output_path = torrent_file_path.with_name(f".bulldozer-{os.getpid()}.torrent.tmp")
+        output_path.unlink(missing_ok=True)
+        command = ['mktorrent', '-p']
         if self.tracker_source:
-            source_tag = f' -s {self.tracker_source}'
-        command = f'mktorrent -p{source_tag} -a {self.announce_url} -o "{torrent_file_path}" -l {piece_size} "{self.podcast.folder_path}"'
+            command += ['-s', str(self.tracker_source)]
+        command += [
+            '-a', str(self.announce_url),
+            '-o', str(output_path),
+            '-l', str(piece_size),
+            str(self.podcast.folder_path),
+        ]
         log(f"Creating torrent file: {torrent_file_path}", level="debug")
-        run_command(command, progress_description="Creating torrent file")
+        # The announce URL carries the tracker passkey.
+        _, return_code = run_command(command, progress_description="Creating torrent file", secrets=[self.announce_url])
+        if return_code != 0 or not output_path.exists():
+            output_path.unlink(missing_ok=True)
+            announce(f"mktorrent failed to create {torrent_file_path}. See the log for its output.", "error")
+            return None
+        os.replace(output_path, torrent_file_path)
         return torrent_file_path

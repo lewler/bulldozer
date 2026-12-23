@@ -86,11 +86,15 @@ class Podcast:
         log(f"RSS file path: {rss_file_path}", "info")
         log(f"Output directory: {self.folder_path}", "info")
         
-        command = (
-            f'podcast-dl --file "{rss_file_path}" --out-dir "{self.folder_path}" '
-            f'--episode-template "{episode_template}" '
-            f'--include-meta --threads {threads} --add-mp3-metadata'
-        )
+        command = [
+            'podcast-dl',
+            '--file', str(rss_file_path),
+            '--out-dir', str(self.folder_path),
+            '--episode-template', episode_template,
+            '--include-meta',
+            '--threads', str(threads),
+            '--add-mp3-metadata',
+        ]
         log(f"Executing podcast-dl command", "info")
         download_output, return_code = run_command(command, progress_description="Downloading podcast episodes", track_progress=True, total_episodes=self.rss.metadata['total_episodes'])
         log(f"podcast-dl command completed with return code: {return_code}", "info")
@@ -123,6 +127,9 @@ class Podcast:
         """
         if not self.config.get('dupecheck', False):
             log("Skipping duplicate check because 'dupecheck' is disabled in the config.", "info")
+            if self.config.get('api_key') and self.config.get('dupecheck_url'):
+                # Before 0.7.5 the check ran whenever these two were set.
+                announce("Duplicate check is off. Set 'dupecheck: true' in config.yaml to check the tracker for duplicates.", "info")
             return
 
         if not self.config.get('api_key') or not self.config.get('dupecheck_url'):
@@ -158,13 +165,16 @@ class Podcast:
         Clean up and exit.
         """
         log("Cleaning up and exiting...", "debug")
-        staging_runtime = self.config.get('_staging_runtime', {})
-        if self.source_is_local_folder and not staging_runtime.get('active', False):
+        # Only a download Bulldozer made itself is removed. A folder the user
+        # pointed us at (or a staged copy of it) is never deleted here.
+        if self.source_is_local_folder:
             log(f"Skipping cleanup for local folder input {self.folder_path}", "info")
+            announce(f"Stopping here. {self.folder_path} was left untouched.", "info")
             exit(1)
 
         if self.folder_path.exists():
             shutil.rmtree(self.folder_path)
+            announce(f"Stopping here. The download folder {self.folder_path} was removed.", "info")
         exit(1)
 
     def load_from_database(self, refresh=False):

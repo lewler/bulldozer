@@ -3,7 +3,7 @@ import requests
 import json
 import hashlib
 import time
-from ..utils import spinner, log, announce, ask_yes_no, get_from_cache, write_to_cache
+from ..utils import spinner, log, announce, ask_yes_no, get_from_cache, write_to_cache, HTTP_TIMEOUT
 
 class Podcastindex:
     def __init__(self, key, secret, url):
@@ -33,7 +33,12 @@ class Podcastindex:
                 'User-Agent': 'postcasting-index-python-cli'
             }
 
-            response = requests.post(url, headers=headers)
+            try:
+                response = requests.post(url, headers=headers, timeout=HTTP_TIMEOUT)
+            except requests.exceptions.RequestException as e:
+                log(f"Podcastindex query failed: {e}", "error")
+                spin.fail('✖')
+                return
 
             if response.status_code == 200:
                 data = response.json()

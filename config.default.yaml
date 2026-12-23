@@ -155,6 +155,16 @@ podcastindex:
   secret: null # The Podcast Index API secret
   url: https://api.podcastindex.org/api/1.0/search/byterm?q= # The Podcast Index API URL
 
+# Apple Podcasts (iTunes) lookup. Only used when a folder has no podcast-dl
+# metadata file: the podcast name is then sent to itunes.apple.com to find the
+# description, artwork and categories. No account is needed.
+itunes:
+  active: true # Whether to look up missing metadata on Apple Podcasts
+
+# Folders to search for existing metadata.json files (e.g. an Audiobookshelf
+# metadata/items directory) when a folder has no podcast-dl metadata file
+metadata_lookup_paths: []
+
 ## Scraper settings
 # Podnews settings
 podnews:
@@ -358,6 +368,11 @@ conflicing_dates_replacement: '{date} Ep. {episode} - {title}'
 clean_name: '^(.*?)(?=\()'
 
 ## Templates
+# Whether to include the RSS feed URL in the report links and the tracker
+# description. Leave this off for private or premium feeds: their URL contains
+# your personal token and identifies you as the subscriber.
+publish_feed_url: false
+
 # The template for the name to use in the report
 name_template_file: name
 

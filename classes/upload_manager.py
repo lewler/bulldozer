@@ -47,6 +47,15 @@ class UploadManager:
             announce(result.status_message, "celebrate")
             if result.tracker_torrent_path:
                 announce(f"Tracker torrent saved to {result.tracker_torrent_path}", "info")
+            if result.tracker_torrent_download_failed:
+                # The tracker's copy is the one to seed; the local torrent is not a
+                # stand-in for it when the download was wanted but failed.
+                announce(
+                    "Skipping torrent client injection because the tracker torrent could not be downloaded. "
+                    "Rerun once it is available.",
+                    "warning",
+                )
+                return result
             client_torrent_path = result.tracker_torrent_path or self.torrent_path
             try:
                 client_result = ClientManager(self.podcast, self.config).run(client_torrent_path)
@@ -88,4 +97,5 @@ class UploadManager:
             announce(warning, "warning")
         if dry_run:
             announce("Dry run complete. Payload and assets validated without submitting to the tracker.", "celebrate")
-        log(f"Prepared upload payload: {preparation.payload}", "debug")
+        loggable_payload = {key: ("<redacted>" if key == "_token" else value) for key, value in preparation.payload.items()}
+        log(f"Prepared upload payload: {loggable_payload}", "debug")

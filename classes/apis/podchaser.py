@@ -3,7 +3,7 @@ import json
 import time
 from pathlib import Path
 import requests
-from ..utils import spinner, log, announce, ask_yes_no, get_from_cache, write_to_cache
+from ..utils import spinner, log, announce, ask_yes_no, get_from_cache, write_to_cache, HTTP_TIMEOUT
 
 class Podchaser:
     TOKEN_CACHE_KEY = "podchaser-auth.json"
@@ -119,7 +119,11 @@ class Podchaser:
         headers = {
             "Content-Type": "application/json",
         }
-        response = requests.post(self.url, json=payload, headers=headers)
+        try:
+            response = requests.post(self.url, json=payload, headers=headers, timeout=HTTP_TIMEOUT)
+        except requests.exceptions.RequestException as e:
+            log(f"Podchaser auth request failed: {e}", "error")
+            return None
         if response.status_code != 200:
             log(f"Podchaser auth failed with status code {response.status_code}", "error")
             log(response.text, "debug")
@@ -209,7 +213,11 @@ class Podchaser:
                         "Content-Type": "application/json",
                         "Authorization": f"Bearer {token}"
                     }
-                    return requests.post(self.url, json=payload, headers=headers), token
+                    try:
+                        return requests.post(self.url, json=payload, headers=headers, timeout=HTTP_TIMEOUT), token
+                    except requests.exceptions.RequestException as e:
+                        log(f"Podchaser query failed: {e}", "error")
+                        return None, None
 
                 response, _ = run_request()
                 if response is None:

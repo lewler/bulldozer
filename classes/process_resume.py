@@ -7,7 +7,9 @@ from pathlib import Path
 from .client_manager import ClientManager
 from .report import Report
 from .split_run_state import find_existing_local_torrent, find_existing_tracker_torrent, get_split_folder_record
+from .split_run_state import AUDIO_SUFFIXES, folder_content_fingerprint, is_split_state_bound
 from .torrent_creator import TorrentCreator
+from .torrent_file import TorrentParseError, read_folder_file_list, read_torrent_file_list, torrent_matches_folder
 
 
 @dataclass
@@ -24,6 +26,7 @@ class ProcessResumeStatus:
     client_present: bool
     client_save_path: str | None = None
     client_infohash: str | None = None
+    content_changed: bool = False
 
     @property
     def any_prior_step(self):
@@ -81,9 +84,26 @@ def inspect_process_resume_status(podcast, config, announce_url=None, base_dir=N
         if state_path:
             tracker_torrent_path = find_existing_tracker_torrent(config, state_path, podcast.folder_path.name)
 
-    upload_exists = bool(folder_record) or bool(tracker_torrent_path)
+    # A record is created as soon as a folder is organized, so its mere existence
+    # says nothing about the upload. Only a completed upload (or the torrent the
+    # tracker handed back) counts.
+    upload_exists = bool(folder_record.get("completed_at")) or bool(tracker_torrent_path)
     upload_details_url = folder_record.get("details_url")
-    processed = bool(folder_record.get("processed_at"))
+
+    # "Processed" has to describe the files that are on disk now. A staged tree
+    # that was just rebuilt from the source holds raw files again, whatever
+    # reports or torrents an earlier run left next to it.
+    freshly_staged = bool(
+        config.get("_staging_runtime", {}).get("fresh", False)
+        or config.get("_runtime", {}).get("fresh_download", False)
+    )
+    content_changed = False
+    recorded_processed = bool(folder_record.get("processed_at"))
+    if recorded_processed:
+        recorded_fingerprint = folder_record.get("content_fingerprint")
+        if recorded_fingerprint and recorded_fingerprint != folder_content_fingerprint(podcast.folder_path):
+            content_changed = True
+    processed = recorded_processed and not content_changed
 
     client_present = bool(folder_record.get("client_present", False))
     client_save_path = folder_record.get("client_save_path")
@@ -93,12 +113,23 @@ def inspect_process_resume_status(podcast, config, announce_url=None, base_dir=N
         client_status = ClientManager(podcast, config).inspect(inspect_torrent_path)
     except Exception:
         client_status = None
+    if client_status is None and not (inspect_torrent_path and Path(inspect_torrent_path).exists()):
+        # No torrent exists for this folder (yet): whatever an earlier run put
+        # in the client was made for other files or another folder name.
+        client_present = False
     if client_status:
         client_present = client_status.present
         client_save_path = client_status.save_path
         client_infohash = client_status.infohash
-    if not processed:
-        processed = any([report_exists, local_torrent_exists, upload_exists, client_present])
+    if not recorded_processed and not freshly_staged:
+        # Older runs left no record: judge from what they left behind. An upload
+        # remembered outside a split run says nothing about the files on disk now.
+        upload_implies_processed = upload_exists and is_split_state_bound(config)
+        processed = any([report_exists, local_torrent_exists, upload_implies_processed, client_present])
+        if processed and local_torrent_exists and _describes_other_files(local_torrent_path, podcast.folder_path):
+            # Files were added, removed or replaced since that torrent was made.
+            processed = False
+            content_changed = True
 
     return ProcessResumeStatus(
         label_text=label_text,
@@ -113,7 +144,50 @@ def inspect_process_resume_status(podcast, config, announce_url=None, base_dir=N
         client_present=client_present,
         client_save_path=client_save_path,
         client_infohash=client_infohash,
+        content_changed=content_changed,
     )
+
+
+def _describes_other_files(torrent_path, folder_path):
+    """
+    Whether a readable torrent lists different files than the folder holds.
+    (An unreadable one proves nothing about the folder.)
+    """
+    def audio_only(entries):
+        return {entry for entry in entries if Path(entry[0]).suffix.lower() in AUDIO_SUFFIXES}
+
+    try:
+        # Episodes only: a stray .DS_Store is no reason to organize the folder again.
+        return audio_only(read_torrent_file_list(torrent_path)) != audio_only(read_folder_file_list(folder_path))
+    except (OSError, TorrentParseError):
+        return False
+
+
+def drop_stale_torrents(step_status, folder_path):
+    """
+    Forget torrents that no longer describe the folder.
+
+    Call this once the folder has its final contents (after organizing). A torrent
+    made from different files cannot be uploaded for, or seeded from, this folder.
+
+    :return: Tuple of (local torrent was stale, tracker torrent was stale).
+    """
+    local_stale = False
+    tracker_stale = False
+    # The client was asked about the tracker torrent when there was one, else the local one.
+    client_checked_local = step_status.tracker_torrent_path is None
+    if step_status.local_torrent_exists and step_status.local_torrent_path:
+        if not torrent_matches_folder(step_status.local_torrent_path, folder_path):
+            local_stale = True
+            step_status.local_torrent_exists = False
+    if step_status.tracker_torrent_path:
+        if not torrent_matches_folder(step_status.tracker_torrent_path, folder_path):
+            tracker_stale = True
+            step_status.tracker_torrent_path = None
+    if tracker_stale or (local_stale and client_checked_local):
+        # What the client holds is the outdated torrent, not one for these files.
+        step_status.client_present = False
+    return local_stale, tracker_stale
 
 
 def build_folder_label(folder_name):

@@ -10,7 +10,7 @@ import requests
 from mutagen import File as MutagenFile
 
 from .utils import log, archive_metadata, open_file_case_insensitive, find_case_insensitive_files
-from .utils import copy_file
+from .utils import copy_file, ask_yes_no, is_interactive_terminal
 from .data_formatter import DataFormatter
 from .apis.podchaser import Podchaser
 from .apis.podcastindex import Podcastindex
@@ -19,6 +19,10 @@ from .scrapers.podnews import Podnews
 
 ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
 ITUNES_NAMESPACES = {"itunes": "http://www.itunes.com/dtds/podcast-1.0.dtd"}
+# _score_title_match: 3 and up means the titles are equal or one contains the
+# other. 1-2 means they only share some words ("The Bill Show" vs "The Obscure
+# Show"), which is not a match.
+MIN_TITLE_MATCH_SCORE = 3
 
 class PodcastMetadata:
     def __init__(self, podcast, config):
@@ -164,7 +168,7 @@ class PodcastMetadata:
         candidates = [
             ("Official Website", self.data.get("link")),
             ("Apple Podcasts", self.data.get("collectionViewUrl") or self.data.get("itunesPageURL")),
-            ("RSS Feed", _sanitize_public_metadata_url(self.get_rss_feed())),
+            ("RSS Feed", self.get_publishable_rss_feed()),
             ("Podchaser", self.external_data.get("podchaser", {}).get("webUrl") or self.external_data.get("podchaser", {}).get("url")),
             ("Podcast Index", _build_podcastindex_url(self.external_data.get("podcastindex", {}).get("id"))),
             ("Podnews", self.external_data.get("podnews", {}).get("url")),
@@ -214,6 +218,28 @@ class PodcastMetadata:
             return None
         
         return self.data.get('feedUrl') or self.data.get('feedURL') or self.data.get('rssUrl')
+
+    def get_publishable_rss_feed(self):
+        """
+        Get the RSS feed URL for use in reports and tracker descriptions.
+
+        Off unless 'publish_feed_url' is enabled: a private or premium feed URL
+        identifies the subscriber, and there is no reliable way to recognise every
+        provider's token format in order to strip it.
+
+        :return: The feed URL, or None when it should not be published.
+        """
+        if not self.may_publish_feed_urls():
+            return None
+        return _sanitize_public_metadata_url(self.get_rss_feed())
+
+    def may_publish_feed_urls(self):
+        """
+        Whether feed URLs (from any source) may appear in reports and descriptions.
+        """
+        if not self.config.get('publish_feed_url', False):
+            return False
+        return not getattr(getattr(self.podcast, 'rss', None), 'censor_rss', False)
 
     def get_image_url(self):
         """
@@ -309,10 +335,6 @@ class PodcastMetadata:
         if env_path:
             roots.append(Path(env_path).expanduser())
 
-        default_abs_path = Path("/mnt/Pool/Services/Data/audiobookshelf/metadata/items")
-        if default_abs_path.exists():
-            roots.append(default_abs_path)
-
         seen_roots = set()
         best_match = None
         best_score = -1
@@ -334,11 +356,15 @@ class PodcastMetadata:
                     best_match = data
                     best_score = score
 
-        if not best_match or best_score < 2:
+        if not best_match or best_score < MIN_TITLE_MATCH_SCORE:
             return None
         return _normalize_lookup_metadata(best_match)
 
     def _search_itunes_metadata(self, search_terms):
+        if not self.config.get("itunes", {}).get("active", True):
+            log("iTunes metadata lookup is disabled in the config.", "debug")
+            return None
+
         best_result = None
         best_score = -1
         for term in search_terms:
@@ -359,8 +385,19 @@ class PodcastMetadata:
             if best_score >= 4:
                 break
 
-        if not best_result or best_score < 2:
+        if not best_result or best_score < MIN_TITLE_MATCH_SCORE:
             return None
+
+        # Whatever is picked here ends up in the report and the tracker upload,
+        # so a fuzzy match is confirmed the same way the other sources are.
+        if not _is_exact_title_match(best_result.get("collectionName"), search_terms):
+            title = best_result.get("collectionName")
+            url = best_result.get("collectionViewUrl")
+            if not is_interactive_terminal():
+                log(f"Ignoring inexact iTunes match '{title}' for {self.podcast.name} (not running interactively)", "info")
+                return None
+            if not ask_yes_no(f"No metadata file found. Use '{title}' from Apple Podcasts ({url})"):
+                return None
 
         normalized = _normalize_itunes_metadata(best_result)
         rss_feed = normalized.get("feedUrl")
@@ -571,6 +608,13 @@ class PodcastMetadata:
 def _normalize_lookup_text(value):
     normalized = re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold())
     return re.sub(r"\s+", " ", normalized).strip()
+
+
+def _is_exact_title_match(candidate, search_terms):
+    normalized_candidate = _normalize_lookup_text(candidate)
+    return bool(normalized_candidate) and any(
+        normalized_candidate == _normalize_lookup_text(term) for term in search_terms
+    )
 
 
 def _score_title_match(candidate, search_terms):

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import base64
 import http.cookiejar
+import ipaddress
 import json
 import re
+import socket
 import tempfile
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
@@ -15,11 +17,15 @@ from bs4 import BeautifulSoup
 from PIL import Image, ImageFilter, ImageOps
 
 from ..split_run_state import remember_upload_prompt_defaults
+from ..torrent_file import is_torrent_data
 from ..upload_context import ReleaseProfile, UploadContextBuilder
-from ..utils import ask_yes_no, ask_yes_no_default, choose_option, take_input
+from ..utils import ask_yes_no, ask_yes_no_default, choose_option, log, take_input
 
 
 MAX_UPLOAD_BYTES = 950_000
+MAX_REMOTE_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_REMOTE_PAGE_BYTES = 5 * 1024 * 1024
+MAX_PUBLIC_REDIRECTS = 5
 UPLOAD_SAFETY_MARGIN_BYTES = 25_000
 DEFAULT_COVER_SIZE = (600, 600)
 DEFAULT_BANNER_SIZE = (1280, 720)
@@ -57,6 +63,9 @@ class UploadResult:
     validation_errors: list[str] = field(default_factory=list)
     status_message: str = ""
     tracker_torrent_path: Path | None = None
+    # True when the upload went through but the tracker's torrent could not be
+    # fetched afterwards. The upload must not be retried in that case.
+    tracker_torrent_download_failed: bool = False
 
 
 class Unit3DWebUploader:
@@ -73,6 +82,10 @@ class Unit3DWebUploader:
         self.require_images = self.upload_config.get("require_images", True)
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": self.user_agent})
+        # Image and page URLs come from feeds and metadata, not from the tracker.
+        # They are fetched without the tracker's cookies and only from public hosts.
+        self.public_session = requests.Session()
+        self.public_session.headers.update({"User-Agent": self.user_agent})
         self._temp_dir = tempfile.TemporaryDirectory(prefix="bulldozer-upload-")
         self.temp_dir = Path(self._temp_dir.name)
         self.release_profile = None
@@ -166,34 +179,59 @@ class Unit3DWebUploader:
             for handle in handles:
                 handle.close()
 
-        if self._looks_like_login_page(response.url, response.text):
-            return UploadResult(success=False, status_message="Upload failed because the session appears to be expired.")
+        # Being redirected to the new torrent is the tracker's own confirmation,
+        # even if that page then fails to load: the upload has happened and must
+        # not be repeated. Links found in the page body are weaker evidence (an
+        # error page can list other people's torrents), so they only count on a
+        # successful response that reports no errors and is not the upload form
+        # being shown again.
+        details_url, download_url = extract_success_links(
+            self.base_url, str(response.url), response.text, search_html=False
+        )
+        if not details_url:
+            if self._looks_like_login_page(response.url, response.text):
+                return UploadResult(
+                    success=False, status_message="Upload failed because the session appears to be expired."
+                )
+            if response.status_code >= 400:
+                return UploadResult(
+                    success=False,
+                    validation_errors=extract_validation_errors(response.text),
+                    status_message=f"Upload failed with HTTP {response.status_code}.",
+                )
+            validation_errors = extract_validation_errors(response.text)
+            if validation_errors:
+                return UploadResult(
+                    success=False,
+                    validation_errors=validation_errors,
+                    status_message="Tracker returned validation errors.",
+                )
+            if not page_has_upload_form(response.text):
+                details_url, download_url = extract_success_links(self.base_url, str(response.url), response.text)
 
-        details_url, download_url = extract_success_links(self.base_url, str(response.url), response.text)
         if details_url and download_url:
             tracker_torrent_path = None
+            download_failed = False
+            status_message = f"Upload completed successfully: {details_url}"
             if self.upload_config.get("download_uploaded_torrent", True):
-                tracker_torrent_path = self._download_uploaded_torrent(download_url)
+                # The upload itself is done at this point. Failing to fetch the
+                # torrent afterwards must not turn it into a failure, or the next
+                # run uploads a duplicate.
+                try:
+                    tracker_torrent_path = self._download_uploaded_torrent(download_url)
+                except (requests.RequestException, ValueError, OSError) as error:
+                    download_failed = True
+                    log(f"Downloading the tracker torrent from {download_url} failed: {error}", "warning")
+                    status_message += (
+                        f" (the tracker torrent could not be downloaded: {error}; fetch it manually from {download_url})"
+                    )
             return UploadResult(
                 success=True,
                 details_url=details_url,
                 download_url=download_url,
-                status_message=f"Upload completed successfully: {details_url}",
+                status_message=status_message,
                 tracker_torrent_path=tracker_torrent_path,
-            )
-
-        validation_errors = extract_validation_errors(response.text)
-        if validation_errors:
-            return UploadResult(
-                success=False,
-                validation_errors=validation_errors,
-                status_message="Tracker returned validation errors.",
-            )
-
-        if response.status_code >= 400:
-            return UploadResult(
-                success=False,
-                status_message=f"Upload failed with HTTP {response.status_code}.",
+                tracker_torrent_download_failed=download_failed,
             )
 
         return UploadResult(
@@ -605,29 +643,64 @@ class Unit3DWebUploader:
                 return resolved
         return None
 
+    def _fetch_public_url(self, url, max_bytes):
+        """
+        Fetch a third-party URL taken from a feed or from metadata.
+
+        Such a URL is not trusted: it may point at the local network or redirect
+        there. Every hop must be plain http(s) to a public address, the tracker
+        session's cookies are not used, and the body size is capped.
+
+        :return: Tuple of (content bytes, Content-Type header, final URL), or None.
+        """
+        current_url = str(url)
+        for _ in range(MAX_PUBLIC_REDIRECTS + 1):
+            if not is_public_http_url(current_url):
+                log(f"Not fetching {current_url}: not a public http(s) address", "warning")
+                return None
+            try:
+                with self.public_session.get(current_url, timeout=self.timeout, allow_redirects=False, stream=True) as response:
+                    if response.is_redirect or response.is_permanent_redirect:
+                        location = response.headers.get("Location")
+                        if not location:
+                            return None
+                        current_url = urljoin(current_url, location)
+                        continue
+                    if not response.ok:
+                        return None
+                    content = bytearray()
+                    for chunk in response.iter_content(chunk_size=65536):
+                        content.extend(chunk)
+                        if len(content) > max_bytes:
+                            log(f"Skipping {current_url}: larger than {max_bytes} bytes", "warning")
+                            return None
+                    return bytes(content), response.headers.get("Content-Type"), current_url
+            except requests.RequestException:
+                return None
+        log(f"Not fetching {url}: too many redirects", "warning")
+        return None
+
     def _download_remote_image(self, image_url, prefix):
         if not image_url:
             return None
-        try:
-            response = self.session.get(image_url, timeout=self.timeout, allow_redirects=True)
-        except requests.RequestException:
+        fetched = self._fetch_public_url(image_url, MAX_REMOTE_IMAGE_BYTES)
+        if not fetched or not fetched[0]:
             return None
-        if not response.ok or not response.content:
-            return None
-        suffix = image_suffix_from_response(image_url, response.headers.get("Content-Type"))
+        content, content_type, _ = fetched
+        suffix = image_suffix_from_response(image_url, content_type)
         output_path = self.temp_dir / f"{prefix}-{abs(hash(image_url))}{suffix}"
-        output_path.write_bytes(response.content)
+        output_path.write_bytes(content)
         return output_path
 
     def _extract_page_image_candidates(self, page_url):
-        try:
-            response = self.session.get(page_url, timeout=self.timeout, allow_redirects=True)
-        except requests.RequestException:
+        fetched = self._fetch_public_url(page_url, MAX_REMOTE_PAGE_BYTES)
+        if not fetched:
             return []
-        if not response.ok or "html" not in response.headers.get("Content-Type", "text/html"):
+        content, content_type, final_url = fetched
+        if "html" not in (content_type or "text/html"):
             return []
 
-        soup = BeautifulSoup(response.text, "html.parser")
+        soup = BeautifulSoup(content, "html.parser")
         candidates = []
         selectors = [
             ("meta", {"property": "og:image"}, "content"),
@@ -640,7 +713,7 @@ class Unit3DWebUploader:
                 continue
             value = node.get(value_key)
             if value:
-                candidates.append(urljoin(page_url, value))
+                candidates.append(urljoin(final_url, value))
         return candidates
 
     def _is_banner_candidate(self, image_path):
@@ -690,9 +763,14 @@ class Unit3DWebUploader:
         return warnings
 
     def _download_uploaded_torrent(self, download_url):
+        # This request carries the tracker session cookies.
+        if not is_same_origin(self.base_url, download_url, allow_https_upgrade=True):
+            raise ValueError(f"the download link points to a different site ({download_url})")
         response = self.session.get(download_url, timeout=self.timeout, allow_redirects=True)
         if not response.ok:
-            raise ValueError(f"Upload succeeded but downloading the tracker torrent failed: HTTP {response.status_code}")
+            raise ValueError(f"HTTP {response.status_code}")
+        if not is_torrent_data(response.content):
+            raise ValueError("the tracker did not return a torrent file")
 
         tracker_torrent_path = self._build_tracker_torrent_path()
         if tracker_torrent_path.exists() and not ask_yes_no(
@@ -785,8 +863,53 @@ def extract_upload_form_action(base_url, html):
         if form.find("input", {"name": "torrent"}):
             action = form.get("action")
             if action:
-                return urljoin(f"{base_url}/", action)
+                submit_url = urljoin(f"{base_url}/", action)
+                # The form carries the session cookies' CSRF token and the torrent
+                # (with its private announce URL); it only ever goes to the tracker.
+                if not is_same_origin(base_url, submit_url, allow_https_upgrade=True):
+                    raise ValueError(
+                        f"The upload form on {base_url} posts to a different site ({submit_url}); refusing to submit."
+                    )
+                return submit_url
     return None
+
+
+def is_public_http_url(url):
+    """
+    Whether a URL is plain http(s) and its host resolves only to public addresses.
+    """
+    parsed = urlparse(str(url))
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        resolved = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError, ValueError):
+        return False
+    addresses = {info[4][0] for info in resolved}
+    return bool(addresses) and all(ipaddress.ip_address(address.split("%")[0]).is_global for address in addresses)
+
+
+def page_has_upload_form(html):
+    soup = BeautifulSoup(html, "html.parser")
+    return any(form.find("input", {"name": "torrent"}) for form in soup.find_all("form"))
+
+
+def is_same_origin(base_url, other_url, allow_https_upgrade=False):
+    base = urlparse(str(base_url))
+    other = urlparse(str(other_url))
+    if (base.scheme, base.netloc.lower()) == (other.scheme, other.netloc.lower()):
+        return True
+    # A tracker configured as http:// that sends its own forms to https://.
+    return bool(
+        allow_https_upgrade
+        and base.scheme == "http"
+        and other.scheme == "https"
+        and base.hostname
+        and base.hostname.lower() == (other.hostname or "").lower()
+        and base.port in (None, 80)
+        and other.port in (None, 443)
+    )
 
 
 def extract_form_defaults(html):
@@ -864,7 +987,7 @@ def extract_validation_errors(html):
     return deduped
 
 
-def extract_success_links(base_url, final_url, html):
+def extract_success_links(base_url, final_url, html, search_html=True):
     torrent_id = None
     download_url = None
     final_url = str(final_url)
@@ -878,7 +1001,7 @@ def extract_success_links(base_url, final_url, html):
             download_url = urljoin(f"{base_url}/", final_url)
         break
 
-    if not torrent_id:
+    if not torrent_id and search_html:
         soup = BeautifulSoup(html, "html.parser")
         for pattern in (r"/torrents/download/(\d+)", r"/download/(\d+)"):
             download_link = soup.find("a", href=re.compile(pattern))

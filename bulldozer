@@ -10,21 +10,27 @@ from classes.dupe_checker import DupeChecker
 from classes.file_organizer import FileOrganizer
 from classes.podcast import Podcast
 from classes.process_resume import inspect_process_resume_status
-from classes.process_resume import build_redo_plan
+from classes.process_resume import build_redo_plan, drop_stale_torrents
 from classes.split_run_state import (
     backfill_completed_folders,
     bind_runtime_split_state,
     enable_split_auto_apply,
+    folder_content_fingerprint,
     get_split_auto_apply_redo_plan,
     get_split_folder_paths,
+    get_split_folder_record,
+    get_split_state_path,
     initialize_split_state,
     is_split_auto_apply_active,
     load_split_state,
     mark_split_folder_client_injected,
     mark_split_folder_processed,
+    split_state_matches_source,
+    split_state_source_changed,
 )
 from classes.staging_manager import StagingManager
 from classes.torrent_creator import TorrentCreator
+from classes.torrent_file import torrent_matches_folder
 from classes.utils import load_config, setup_logging, announce, ask_yes_no, check_config, log, fix_folder_name, is_interactive_terminal, choose_option
 from classes.utils import rename_folder, check_and_install_podcast_dl, check_and_install_mktorrent
 from classes.report import Report
@@ -40,7 +46,7 @@ def main(input, censor_rss, report_only=False, search_term=None, download_only=F
     :param censor_rss: Whether to censor the RSS feed or not
     """
     global config
-    print("· • —– ++ ---| Bulldozer v0.7.4 |--- ++ —– • ·")
+    print("· • —– ++ ---| Bulldozer v0.7.5 |--- ++ —– • ·")
     
     # Check for required dependencies at startup
     log("Checking required dependencies...", "info")
@@ -116,6 +122,8 @@ def main(input, censor_rss, report_only=False, search_term=None, download_only=F
         temp_dir.mkdir(parents=True, exist_ok=True)
         podcast = Podcast(name, temp_dir, config, source_rss_file, censor_rss, True, search_term, match_titles, after_date, before_date, latest_episode_only)
         podcast.download_episodes(threads)
+        # Just downloaded: unorganized, whatever an earlier run of the same show left next to it.
+        config["_runtime"]["fresh_download"] = True
         name = podcast.name
         folder_path = temp_dir
 
@@ -193,10 +201,10 @@ def prepare_split_queue(podcast, report_only, search_term, censor_rss):
         return None
     split_mode = getattr(podcast, "split_mode", None)
     if split_mode == "yearly":
-        state_path = StagingManager(config).resolve_split_state_path(
-            config.get("_staging_runtime", {}).get("source_path", podcast.folder_path),
-            podcast.name,
-        )
+        # The state file sits next to the year folders. For a staged run that is
+        # the staging root (where a rerun looks for it); for an unstaged run it is
+        # the source's parent, where the year folders were just created.
+        state_path = get_split_state_path(Path(split_folder_paths[0]).parent, podcast.name)
         state = initialize_split_state(
             state_path,
             config.get("_staging_runtime", {}).get("source_path", podcast.folder_path),
@@ -211,7 +219,7 @@ def prepare_split_queue(podcast, report_only, search_term, censor_rss):
                 f"Found {completed_count} yearly folder(s) with existing completion state. Completed steps will default to skip unless you choose to redo them.",
                 "info",
             )
-        split_folder_paths = [Path(state_path).parent / folder_name for folder_name in state.get("split_folders", []) if (Path(state_path).parent / folder_name).exists()]
+        split_folder_paths = [Path(folder_path) for folder_path in split_folder_paths if Path(folder_path).exists()]
         if not split_folder_paths:
             return []
 
@@ -244,6 +252,26 @@ def load_resume_split_queue(staging_manager, source_folder_path, display_name, s
     if not state or state.get("split_mode") != "yearly":
         return None
 
+    if not split_state_matches_source(state, source_folder_path):
+        announce(
+            f"Ignoring the saved yearly split state for '{display_name}': it was created from {state.get('source_path')}, "
+            f"not {Path(source_folder_path).resolve()}.",
+            "warning",
+        )
+        return None
+
+    if split_state_source_changed(state):
+        announce(
+            f"The source folder for '{display_name}' has changed since the yearly split was staged (episodes added or removed).",
+            "warning",
+        )
+        if not is_interactive_terminal() or ask_yes_no(
+            "Would you like to restage and split it again from the source folder now?",
+            default_yes=True,
+        ):
+            return None
+        announce("Continuing with the previously staged yearly folders; new episodes are not included.", "warning")
+
     state = backfill_completed_folders(config, state_path, state)
     completed_count = len((state.get("completed_folders") or {}).keys())
     bind_runtime_split_state(config, state_path, state)
@@ -267,6 +295,9 @@ def load_resume_split_queue(staging_manager, source_folder_path, display_name, s
     if not split_folder_paths:
         announce("No existing yearly split folders were found for the saved split state.", "warning")
         return []
+    # The staged tree is reused as-is, so the staging protections (no tag rewrites
+    # through hardlinks, owned-folder replacement) must stay in force.
+    staging_manager.bind_existing(source_folder_path, Path(state_path).parent)
     return build_split_podcast_queue(split_folder_paths, search_term, censor_rss)
 
 
@@ -299,6 +330,11 @@ def process_podcast(podcast, search_term=None, report_only=False, refresh=False,
 
     podcast.analyze_files()
 
+    if not podcast.analyzer.bitrates:
+        announce(f"No usable audio files (.mp3/.m4a) found in {podcast.folder_path}, nothing to do.", "error")
+        podcast.db.close()
+        return {"success": False, "redo_plan": {}}
+
     if database_active and not podcast.analyzer.original_files:
         podcast.add_to_database(refresh)
 
@@ -316,6 +352,11 @@ def process_podcast(podcast, search_term=None, report_only=False, refresh=False,
         tracker_source=tracker_source,
     )
     announce_existing_step_status(step_status, upload_requested=upload_requested, client_active=client_active)
+    if step_status.content_changed:
+        announce(
+            f"The files for {step_status.label_text} have changed since they were last processed, so they will be processed again.",
+            "warning",
+        )
 
     revisit_completed_steps = False
     redo_mode = "skip"
@@ -384,12 +425,29 @@ def process_podcast(podcast, search_term=None, report_only=False, refresh=False,
 
     should_process = not report_only and (redo_processing or not step_status.processed)
     if should_process:
+        inspected_folder_path = podcast.folder_path
         podcast.organize_files(skip_split=skip_split)
         mark_split_folder_processed(config, podcast.folder_path)
+        if podcast.folder_path != inspected_folder_path:
+            # Organizing renamed the folder, and reports, torrents and upload
+            # records are all filed under the folder's name: look again.
+            step_status = inspect_process_resume_status(
+                podcast,
+                config,
+                announce_url=announce_url,
+                base_dir=base_dir,
+                tracker_source=tracker_source,
+            )
+            step_status.processed = False  # nothing to report about that: it has just been done
+            announce_existing_step_status(step_status, upload_requested=upload_requested, client_active=client_active)
+            step_status.processed = True
 
     report = Report(podcast, config)
-    generate_report = redo_report or not step_status.report_exists
-    if step_status.report_exists and not redo_report:
+    # Files that had to be organized again without the user asking for it (they
+    # changed, or were staged afresh) leave any earlier report describing the old ones.
+    report_outdated = should_process and not redo_processing
+    generate_report = redo_report or not step_status.report_exists or report_outdated
+    if not generate_report:
         log(f"Report {step_status.report_path} already exists. Skipping report generation.", "debug")
 
     if not podcast.metadata.has_data and generate_report:
@@ -447,6 +505,34 @@ def process_podcast(podcast, search_term=None, report_only=False, refresh=False,
     if should_process or generate_report:
         podcast.archive_files()
 
+    # The folder now has its final contents. Torrents left over from an earlier
+    # run are only reused if they still describe exactly these files.
+    local_torrent_stale, tracker_torrent_stale = drop_stale_torrents(step_status, podcast.folder_path)
+    if local_torrent_stale:
+        announce(
+            f"The existing torrent {step_status.local_torrent_path} no longer matches the files in "
+            f"{podcast.folder_path.name}; it will be recreated.",
+            "warning",
+        )
+        redo_torrent = True
+    if tracker_torrent_stale:
+        announce(
+            f"The tracker torrent saved for {step_status.label_text} no longer matches the files in "
+            f"{podcast.folder_path.name} and will not be used. Upload again to publish the current files.",
+            "warning",
+        )
+
+    if upload_requested and step_status.upload_exists and not redo_upload and not tracker_torrent_stale:
+        upload_record = get_split_folder_record(config, podcast.folder_path) or {}
+        uploaded_fingerprint = upload_record.get("uploaded_fingerprint")
+        if uploaded_fingerprint and uploaded_fingerprint != folder_content_fingerprint(podcast.folder_path):
+            announce(
+                f"The files in {podcast.folder_path.name} differ from what was uploaded earlier"
+                f"{' (' + step_status.upload_details_url + ')' if step_status.upload_details_url else ''}. "
+                "They will not be uploaded again unless you choose to redo the upload.",
+                "warning",
+            )
+
     if step_status.local_torrent_exists and not redo_torrent:
         torrent_path = step_status.local_torrent_path
     elif step_status.upload_exists and not redo_upload and step_status.tracker_torrent_path and step_status.tracker_torrent_path.exists():
@@ -459,6 +545,13 @@ def process_podcast(podcast, search_term=None, report_only=False, refresh=False,
             tracker_source,
             replace_existing=True if redo_torrent else None,
         )
+        if torrent_path and client_active:
+            # A torrent made just now is only "already in the client" if the client says so.
+            try:
+                client_status = ClientManager(podcast, config).inspect(torrent_path)
+            except Exception:
+                client_status = None
+            step_status.client_present = bool(client_status and client_status.present)
 
     if upload_requested:
         if not torrent_path or not Path(torrent_path).exists():
@@ -470,8 +563,10 @@ def process_podcast(podcast, search_term=None, report_only=False, refresh=False,
                 if step_status.client_present and not redo_client:
                     log(f"Skipping client injection for {step_status.label_text}, torrent already present in client.", "debug")
                 else:
-                    client_torrent_path = step_status.tracker_torrent_path or torrent_path
-                    if not client_torrent_path or not Path(client_torrent_path).exists():
+                    client_torrent_path = step_status.tracker_torrent_path
+                    if upload_dry_run:
+                        log("Skipping client injection during an upload dry run.", "debug")
+                    elif not client_torrent_path or not Path(client_torrent_path).exists():
                         announce(
                             f"{step_status.label_text.capitalize()} is already uploaded, but no tracker torrent is available for client injection. Reupload if you need a fresh tracker torrent.",
                             "warning",
@@ -590,14 +685,22 @@ def create_torrent(podcast, announce_url, base_dir, tracker_source, replace_exis
             runtime_config.get("client_active", False),
         ]
     )
+    existing_torrent = torrent_creator.get_torrent_path()
+    if existing_torrent.exists() and not replace_existing and not torrent_matches_folder(existing_torrent, podcast.folder_path):
+        announce(
+            f"The existing torrent {existing_torrent} does not match the files in {podcast.folder_path.name}; it has to be recreated.",
+            "warning",
+        )
+        replace_existing = True
     if runtime_config.get("split_auto_apply_remaining", False):
         if replace_existing is None:
             replace_existing = True
         return torrent_creator.create_torrent(piece_size, replace_existing=replace_existing)
-    if ask_yes_no(f'Would you like to create the torrent now (piece size calcualted to {piece_size})', default_yes=default_yes):
+    if ask_yes_no(f'Would you like to create the torrent now (piece size calculated to {piece_size})', default_yes=default_yes):
         return torrent_creator.create_torrent(piece_size, replace_existing=replace_existing)
-    existing_torrent = torrent_creator.get_torrent_path()
-    if existing_torrent.exists():
+    # replace_existing means the torrent on disk is known to be out of date (or
+    # the user asked for a new one): declining must not hand the old one on.
+    if existing_torrent.exists() and not replace_existing:
         return existing_torrent
     return None
 

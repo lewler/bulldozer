@@ -287,7 +287,7 @@ class Unit3DWebHelpersTest(unittest.TestCase):
             uploader = Unit3DWebUploader(podcast, config, upload_context, torrent_path)
             tracker_torrent_path = uploader._build_tracker_torrent_path()
             tracker_torrent_path.write_bytes(b"old")
-            response = Mock(ok=True, content=b"new")
+            response = Mock(ok=True, content=b"d4:infod4:name3:newee")
             uploader.session.get = Mock(return_value=response)
             try:
                 with patch("classes.uploaders.unit3d_web.ask_yes_no", return_value=False) as ask_yes_no:

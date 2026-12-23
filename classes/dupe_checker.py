@@ -1,6 +1,6 @@
 # dupe_checker.py
 import requests
-from .utils import announce, log, ask_yes_no
+from .utils import announce, log, ask_yes_no, HTTP_TIMEOUT
 
 class DupeChecker:
     def __init__(self, search_name, url, api_key, warn=True):
@@ -42,7 +42,7 @@ class DupeChecker:
 
         try:
             log(f"Making request to duplicate check API...", "info")
-            response = requests.get(self.url, headers=headers, params=params)
+            response = requests.get(self.url, headers=headers, params=params, timeout=HTTP_TIMEOUT)
             log(f"Received response status code: {response.status_code}", "info")
             response.raise_for_status()
             torrents = response.json()

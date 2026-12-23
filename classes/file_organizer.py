@@ -5,11 +5,50 @@ import shutil
 from datetime import datetime, timedelta
 from pathlib import Path
 from mutagen.easyid3 import EasyID3
+from mutagen.id3 import ID3NoHeaderError
 from mutagen.mp4 import MP4
 from .file_analyzer import extract_date_from_filename_text
 from .utils import spinner, titlecase_filename, announce, log, perform_replacements
 from .utils import format_last_date, ask_yes_no, take_input, normalize_string, reset_yes_to_all
 from .utils import choose_option, is_interactive_terminal
+from .split_run_state import record_folder_rename
+from .staging_manager import is_bulldozer_owned, mark_bulldozer_owned, unmark_bulldozer_owned
+
+DEFAULT_EPISODE_PATTERN = r'(Ep\.?|Episode|E|Part)(\s*)(\d+)'
+TITLE_SEPARATORS = r'[-–—:|]'
+NAME_SEPARATOR = r'(?:\s+[-–—]\s+|\s*[:|]\s+|\s+[:|]\s*)'
+
+
+def get_current_year():
+    return datetime.now().year
+
+
+def safe_rename(source, target):
+    """
+    Rename a file without ever replacing a different existing file.
+
+    Path.rename() silently overwrites on POSIX, so two episodes that normalize to
+    the same name would otherwise destroy one another.
+
+    :return: The path the file has after the call (unchanged when the rename was refused).
+    """
+    source = Path(source)
+    target = Path(target)
+    if target == source:
+        return source
+    if target.exists():
+        case_only_rename = (
+            target.parent == source.parent
+            and target.name.casefold() == source.name.casefold()
+            and target.samefile(source)
+        )
+        if not case_only_rename:
+            log(f"Not renaming '{source.name}' to '{target.name}': a file with that name already exists", "warning")
+            announce(f"Kept '{source.name}' as-is, '{target.name}' already exists", "warning")
+            return source
+    source.rename(target)
+    return target
+
 
 class FileOrganizer:
     def __init__(self, podcast, config):
@@ -24,6 +63,24 @@ class FileOrganizer:
         self.podcast = podcast
         self.config = config
         self.unwanted_files = self.config.get('unwanted_files', [])
+
+    def episode_pattern(self):
+        """
+        The configured episode marker pattern, only matching at a word start.
+
+        Without the boundary the bare "E" alternative matches inside ordinary words
+        ("The 100", "Phase 2", "Route 66").
+        """
+        pattern = self.config.get('episode_pattern', DEFAULT_EPISODE_PATTERN)
+        return re.compile(rf'(?<![A-Za-z0-9])(?:{pattern})', re.IGNORECASE)
+
+    def leading_episode_pattern(self):
+        """
+        Episode marker at the very start of a title, followed by a separator,
+        e.g. "Ep. 07 - Title" or "Episode 5: Title".
+        """
+        pattern = self.config.get('episode_pattern', DEFAULT_EPISODE_PATTERN)
+        return re.compile(rf'^(?:{pattern})\s*(?:{TITLE_SEPARATORS}|\.)\s+', re.IGNORECASE)
 
     def rename_files(self):
         """
@@ -81,8 +138,7 @@ class FileOrganizer:
             new_filename = f"{prefix}{date_part} {episode_number} - {title}{extension}"
             new_path = file_path.with_name(new_filename)
 
-            file_path.rename(new_path)
-            file_path = new_path
+            file_path = safe_rename(file_path, new_path)
 
         return file_path
 
@@ -96,8 +152,7 @@ class FileOrganizer:
         new_name = titlecase_filename(file_path, self.config)
 
         new_path = self.get_new_name(new_name, file_path)
-        file_path.rename(new_path)
-        file_path = new_path
+        file_path = safe_rename(file_path, new_path)
 
         file_path = self.fix_episode_numbering(file_path, ep_nr_at_end_file_pattern)
         return self.apply_sortable_audio_filename(file_path, file_date)
@@ -110,13 +165,11 @@ class FileOrganizer:
         if not file_date or file_date == "Unknown":
             return file_path
 
-        episode_number = self.extract_episode_number(file_path.stem)
-        has_date_conflict = self.has_conflicting_date(file_date)
-        clean_title = self.clean_sortable_title(file_path, file_date)
+        episode_number, clean_title = self.split_sortable_title(file_path, file_date)
         if not clean_title:
-            clean_title = file_path.stem
-
-        if episode_number and has_date_conflict:
+            # The name holds nothing but the date ("[2026-01-05].mp3", "2026-01-05 January 5, 2026.mp3").
+            new_filename = f"{file_date}{file_path.suffix}"
+        elif episode_number and self.has_conflicting_date(file_date):
             new_filename = f"{file_date} Ep. {episode_number} - {clean_title}{file_path.suffix}"
         else:
             new_filename = f"{file_date} {clean_title}{file_path.suffix}"
@@ -124,17 +177,10 @@ class FileOrganizer:
         if new_filename == file_path.name:
             return file_path
 
-        new_path = file_path.with_name(new_filename)
-        file_path.rename(new_path)
-        log(f"Renamed '{file_path}' to sortable '{new_path}'", "debug")
+        new_path = safe_rename(file_path, file_path.with_name(new_filename))
+        if new_path != file_path:
+            log(f"Renamed '{file_path}' to sortable '{new_path}'", "debug")
         return new_path
-
-    def extract_episode_number(self, stem):
-        pattern = re.compile(self.config.get('episode_pattern', r'(Ep\.?|Episode|E|Part)(\s*)(\d+)'), re.IGNORECASE)
-        matches = list(pattern.finditer(stem))
-        if not matches:
-            return None
-        return matches[-1].group(3)
 
     def has_conflicting_date(self, file_date):
         analyzer = getattr(self.podcast, "analyzer", None)
@@ -147,14 +193,19 @@ class FileOrganizer:
                 return True
         return False
 
-    def clean_sortable_title(self, file_path, file_date):
+    def split_sortable_title(self, file_path, file_date):
+        """
+        Reduce a file name to its episode title.
+
+        Only removes what Bulldozer or podcast-dl put there: the date, the podcast
+        name as a delimited prefix/suffix and a leading episode marker. Anything
+        inside the title itself ("Part 2", "Episode 1 Review") is left alone.
+
+        :return: Tuple of (leading episode number or None, cleaned title).
+        """
         title = file_path.stem
         title = re.sub(r'^\[?\d{4}-\d{2}-\d{2}\]?\s*[-–—:|]?\s*', '', title).strip()
         title = re.sub(rf'\b{re.escape(file_date)}\b', '', title, flags=re.IGNORECASE)
-
-        podcast_name = getattr(self.podcast, "name", "")
-        if podcast_name:
-            title = re.sub(re.escape(podcast_name), '', title, flags=re.IGNORECASE)
 
         title = re.sub(
             r'\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|'
@@ -170,13 +221,36 @@ class FileOrganizer:
             title,
             flags=re.IGNORECASE,
         )
-        title = re.sub(self.config.get('episode_pattern', r'(Ep\.?|Episode|E|Part)(\s*)(\d+)'), '', title, flags=re.IGNORECASE)
+        title = self.tidy_title(title)
+
+        podcast_name = getattr(self.podcast, "name", "")
+        if podcast_name:
+            name = re.escape(podcast_name)
+            # A hyphen only separates when it has spaces around it ("Show - Title"),
+            # otherwise it is part of a word ("X-Men", "Non-Serial").
+            title = re.sub(rf'^{name}{NAME_SEPARATOR}', '', title, flags=re.IGNORECASE)
+            title = re.sub(rf'{NAME_SEPARATOR}{name}$', '', title, flags=re.IGNORECASE)
+            title = self.tidy_title(title)
+
+        episode_number = None
+        match = self.leading_episode_pattern().match(title)
+        if match and title[match.end():].strip():
+            episode_number = match.group(3)
+            title = self.tidy_title(title[match.end():])
+
+        return episode_number, title
+
+    def clean_sortable_title(self, file_path, file_date):
+        return self.split_sortable_title(file_path, file_date)[1]
+
+    @staticmethod
+    def tidy_title(title):
         title = re.sub(r'[_]+', ' ', title)
-        title = re.sub(r'\s*-\s*', ' - ', title)
+        title = re.sub(r'\s+-\s*|\s*-\s+', ' - ', title)
         title = re.sub(r'\(\s*\)', '', title)
         title = re.sub(r'\[\s*\]', '', title)
-        title = re.sub(r'^\s*[-–—:|,.()]+\s*', '', title)
-        title = re.sub(r'\s*[-–—:|,.()]+\s*$', '', title)
+        title = re.sub(r'^\s*(?:[-–—:|,]+|\.(?=\s))\s*', '', title)
+        title = re.sub(r'\s*[-–—:|,]+\s*$', '', title)
         title = re.sub(r'\s{2,}', ' ', title).strip()
         return title
 
@@ -257,6 +331,8 @@ class FileOrganizer:
 
                     if metadata_changed:
                         audio.save()
+                except ID3NoHeaderError:
+                    log(f"'{file_path.name}' has no ID3 tag, nothing to update", "debug")
                 except Exception as e:
                     log(f"Error processing file '{file_path.name}': {e}", "error")
 
@@ -275,7 +351,7 @@ class FileOrganizer:
         """
         Pad episode numbers with zeros to make them consistent
         """
-        pattern = re.compile(self.config.get('episode_pattern', r'(Ep\.?|Episode|E|Part)(\s*)(\d+)'), re.IGNORECASE)
+        pattern = self.episode_pattern()
 
         files_with_episodes = []
 
@@ -301,17 +377,17 @@ class FileOrganizer:
 
         for filename, _ in files_with_episodes:
             new_filename = pattern.sub(pad_episode_number, filename.name)
-            new_path = filename.with_name(new_filename)
-
-            filename.rename(new_path)
-            log(f"Renamed '{filename}' to '{new_path}'", "debug")
+            new_path = safe_rename(filename, filename.with_name(new_filename))
+            if new_path != filename:
+                log(f"Renamed '{filename}' to '{new_path}'", "debug")
+                self.podcast.analyzer.update_file_path(filename, new_path)
 
     def find_files_without_episode_numbers(self):
         """
         Find files that share the same date but have no episode number.
         """
         date_pattern = re.compile(self.config.get('date_pattern', r'\b(\d{4}-\d{2}-\d{2})\b'))
-        episode_pattern = re.compile(self.config.get('episode_pattern', r'(Ep\.?|Episode)\s*(\d+)'), re.IGNORECASE)
+        episode_pattern = self.episode_pattern()
 
         files_by_date = {}
 
@@ -349,7 +425,8 @@ class FileOrganizer:
         has_trailer = False
         trailer_patterns = self.config.get('trailer_patterns', [])
         trailer_regex = re.compile('|'.join([re.escape(pattern) for pattern in trailer_patterns]), re.IGNORECASE)
-        if episode_titles and trailer_regex.search(episode_titles[0]):
+        # An empty pattern list compiles to a regex that matches everything.
+        if trailer_patterns and episode_titles and trailer_regex.search(episode_titles[0] or ''):
             log(f"The first episode '{episode_titles[0]}' matches a trailer pattern, adjusting episode numbers -1.", "debug")
             has_trailer = True
 
@@ -367,12 +444,18 @@ class FileOrganizer:
                         padded_episode = str(episode_number).zfill(num_digits)
 
                         clean_title = self.clean_sortable_title(file_path, date)
-                        new_filename = filename_format.format(date=date, episode=padded_episode, title=clean_title) + file_path.suffix
-                        new_path = file_path.with_name(new_filename)
-
-                        file_path.rename(new_path)
-                        log(f"Renamed '{file_path}' to '{new_path}'", "debug")
-                        self.podcast.analyzer.update_file_path(file_path, new_path)
+                        # prefix/suffix keep configs written for the pre-0.7.5 format working
+                        new_filename = filename_format.format(
+                            date=date,
+                            episode=padded_episode,
+                            title=clean_title,
+                            prefix=getattr(self.podcast, "name", ""),
+                            suffix=clean_title,
+                        ) + file_path.suffix
+                        new_path = safe_rename(file_path, file_path.with_name(new_filename))
+                        if new_path != file_path:
+                            log(f"Renamed '{file_path}' to '{new_path}'", "debug")
+                            self.podcast.analyzer.update_file_path(file_path, new_path)
                         break
 
     def check_numbering(self):
@@ -408,9 +491,9 @@ class FileOrganizer:
                             continue
                         title = self.clean_sortable_title(f, date_part)
                         new_filename = f"{date_part} Ep. {episode_number} - {title}{f.suffix}"
-                        new_filepath = f.with_name(new_filename)
-                        f.rename(new_filepath)
-                        self.podcast.analyzer.update_file_path(f, new_filepath)
+                        new_filepath = safe_rename(f, f.with_name(new_filename))
+                        if new_filepath != f:
+                            self.podcast.analyzer.update_file_path(f, new_filepath)
 
     def check_split(self):
         """
@@ -441,94 +524,135 @@ class FileOrganizer:
         if split == "last_full_year":
             current_folder = self.podcast.folder_path.parent / f"{self.podcast.name} --CURRENT--"
 
+            # A folder that already is the "--CURRENT--" folder cannot be split into itself.
+            if current_folder == self.podcast.folder_path:
+                log("Skipping split check, the folder is already the --CURRENT-- folder", "debug")
+                return None
+
             if current_folder.exists():
                 log(f"Current year folder '{current_folder}' already exists", "debug")
-                if not ask_yes_no(f"'{current_folder.name}' already exists, proceed with split anyway?"):
+                if self.config.get('_staging_runtime', {}).get('active') and is_bulldozer_owned(current_folder):
+                    # Left over from an earlier staged run: start it again from
+                    # scratch rather than mixing raw files with organized ones.
+                    if not self.prepare_split_target(current_folder):
+                        return None
+                elif not ask_yes_no(f"'{current_folder.name}' already exists, proceed with split anyway?"):
                     log("Skipping split check, user chose not to proceed - folder exists", "debug")
-                    return
-        
+                    return None
+
             if not current_folder.exists():
                 current_folder.mkdir()
-            
-            for date, year_list in self.podcast.analyzer.file_dates.items():
-                year = int(date[:4])
-                if year == current_year:
-                    for file_path in year_list[:]:
-                        if not file_path.exists():
-                            log(f"File '{file_path}' does not exist", "debug")
-                            continue
-                        new_path = current_folder / file_path.name
-                        if new_path.exists():
-                            log(f"File '{new_path}' already exists", "debug")
-                            if not ask_yes_no(f"'{new_path.name}' already exists, overwrite?", allow_all=True):
-                                log("Skipping file", "debug")
-                                continue
-                            log("Deleting file", "debug")
-                            new_path.unlink()
+                self.claim_split_folder(current_folder)
 
-                        file_path.rename(new_path)
-                        log(f"Moved '{file_path}' to '{new_path}'", "debug")
-                        self.podcast.analyzer.remove_file(file_path)
+            self.move_year_files(current_year, current_folder)
 
             self.duplicate_metadata(current_folder)
             reset_yes_to_all()  # Reset "yes to all" flag after file overwrite section
             announce(f"Podcast split into two folders, current year is in folder appended with --CURRENT--", "info")
             split_folder_paths = [self.podcast.folder_path, current_folder]
-        
+
         elif split == "yearly":
             new_name = f"{self.podcast.name} ({start_year})"
             new_folder_path = self.podcast.folder_path.parent / new_name
-            if not self.prepare_split_target(new_folder_path):
-                return None
-            self.podcast.folder_path.rename(new_folder_path)
-            self.podcast.folder_path = new_folder_path
-            log(f"Renamed original folder to '{new_name}'", "debug")
+            # A folder that is already called "<name> (<start year>)" is its own
+            # first-year target: replacing it would delete the source.
+            if new_folder_path != self.podcast.folder_path:
+                if not self.prepare_split_target(new_folder_path):
+                    return None
+                was_owned = is_bulldozer_owned(self.podcast.folder_path)
+                unmark_bulldozer_owned(self.podcast.folder_path)
+                self.podcast.folder_path.rename(new_folder_path)
+                self.podcast.folder_path = new_folder_path
+                if was_owned:
+                    mark_bulldozer_owned(new_folder_path)
+                log(f"Renamed original folder to '{new_name}'", "debug")
 
-            self.podcast.analyze_files()
+                self.podcast.analyze_files()
 
+            # Only years that actually have episodes get a folder; a gap year
+            # would otherwise produce an empty folder that cannot be processed.
+            years_with_files = self.get_years_with_files()
+            split_folder_paths = [self.podcast.folder_path]
             for year in range(start_year + 1, last_year + 1):
+                if year not in years_with_files:
+                    log(f"No episodes found for {year}, not creating a folder for it", "debug")
+                    continue
                 year_folder = self.podcast.folder_path.parent / f"{self.podcast.name} ({year})"
 
                 if not self.prepare_split_target(year_folder):
+                    announce(
+                        f"Leaving the {year} episodes in '{self.podcast.folder_path.name}' because '{year_folder.name}' was kept",
+                        "warning",
+                    )
                     continue
 
                 year_folder.mkdir()
-
-                for date, year_list in self.podcast.analyzer.file_dates.items():
-                    file_year = int(date[:4])
-                    if file_year == year:
-                        for file_path in year_list[:]:
-                            if not file_path.exists():
-                                log(f"File '{file_path}' does not exist", "debug")
-                                continue
-                            new_path = year_folder / file_path.name
-                            if new_path.exists():
-                                log(f"File '{new_path}' already exists", "debug")
-                                if not ask_yes_no(f"'{new_path.name}' already exists, overwrite?", allow_all=True):
-                                    log("Skipping file", "debug")
-                                    continue
-                                log("Deleting file", "debug")
-                                new_path.unlink()
-
-                            file_path.rename(new_path)
-                            log(f"Moved '{file_path}' to '{new_path}'", "debug")
-                            self.podcast.analyzer.remove_file(file_path)
+                self.claim_split_folder(year_folder)
+                self.move_year_files(year, year_folder)
+                split_folder_paths.append(year_folder)
 
             announce(f"Podcast split into folder for year {start_year}", "info")
 
             reset_yes_to_all()  # Reset "yes to all" flag after file overwrite section
-            split_folder_paths = [self.podcast.folder_path]
-            for year in range(start_year + 1, last_year + 1):
-                year_folder = self.podcast.folder_path.parent / f"{self.podcast.name} ({year})"
+            for year_folder in split_folder_paths[1:]:
                 self.duplicate_metadata(year_folder)
-                announce(f"Podcast split into folder for year {year}", "info")
-                split_folder_paths.append(year_folder)
+                announce(f"Podcast split into folder {year_folder.name}", "info")
 
-            self.podcast.split_folder_paths = split_folder_paths
-            return split_folder_paths
+        else:
+            log(f"Unknown split mode '{split}', skipping split", "warning")
+            return None
 
         self.podcast.split_folder_paths = split_folder_paths
         return split_folder_paths
+
+    def get_years_with_files(self):
+        years = set()
+        for date, files in self.podcast.analyzer.file_dates.items():
+            if not files:
+                continue
+            try:
+                years.add(int(str(date)[:4]))
+            except ValueError:
+                continue
+        return years
+
+    def move_year_files(self, year, target_folder):
+        """
+        Move every analyzed file dated in the given year into the target folder.
+        """
+        for date, year_list in self.podcast.analyzer.file_dates.items():
+            try:
+                file_year = int(str(date)[:4])
+            except ValueError:
+                continue  # "Unknown" dates stay where they are
+            if file_year != year:
+                continue
+            for file_path in year_list[:]:
+                if not file_path.exists():
+                    log(f"File '{file_path}' does not exist", "debug")
+                    continue
+                new_path = target_folder / file_path.name
+                if new_path.resolve() == file_path.resolve():
+                    continue  # already where it belongs; deleting the "existing" file would delete this one
+                if new_path.exists():
+                    log(f"File '{new_path}' already exists", "debug")
+                    if not ask_yes_no(f"'{new_path.name}' already exists, overwrite?", allow_all=True):
+                        log("Skipping file", "debug")
+                        continue
+                    log("Deleting file", "debug")
+                    new_path.unlink()
+
+                file_path.rename(new_path)
+                log(f"Moved '{file_path}' to '{new_path}'", "debug")
+                self.podcast.analyzer.remove_file(file_path)
+
+    def claim_split_folder(self, folder_path):
+        """
+        Record that a split folder inside an active staging tree was created by
+        Bulldozer, so a later run may replace it without asking.
+        """
+        if self.config.get('_staging_runtime', {}).get('active'):
+            mark_bulldozer_owned(folder_path)
 
     def get_split_years(self):
         """
@@ -548,7 +672,7 @@ class FileOrganizer:
             log("Skipping split check, could not parse episode years", "debug")
             return None
 
-        current_year = datetime.now().year
+        current_year = get_current_year()
         if start_year == last_year or last_year != current_year:
             return None
 
@@ -606,10 +730,14 @@ class FileOrganizer:
         log(f"Split target '{folder_path}' already exists", "debug")
         staging_runtime = self.config.get('_staging_runtime', {})
         staging_config = self.config.get('staging', {})
+        # Only folders Bulldozer staged itself are replaced without asking. The
+        # staging root is often the torrent client's save path, which also holds
+        # data Bulldozer has never seen.
+        # Staging can be active without 'staging.active' (uploads always stage).
         auto_replace = (
-            staging_config.get('active')
-            and staging_config.get('overwrite', False)
-            and staging_runtime.get('active')
+            staging_runtime.get('active')
+            and staging_config.get('overwrite', True)
+            and is_bulldozer_owned(folder_path)
         )
         if not auto_replace:
             if not ask_yes_no(f"'{folder_path.name}' already exists, replace it for this split?"):
@@ -617,6 +745,7 @@ class FileOrganizer:
                 return False
 
         shutil.rmtree(folder_path)
+        unmark_bulldozer_owned(folder_path)
         log(f"Removed existing split target '{folder_path}'", "debug")
         return True
 
@@ -723,6 +852,7 @@ class FileOrganizer:
                     return
             
             self.podcast.folder_path.rename(new_folder_path)
+            record_folder_rename(self.config, self.podcast.folder_path, new_folder_path)
             self.podcast.folder_path = new_folder_path
 
         return

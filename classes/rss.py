@@ -153,6 +153,30 @@ class Rss:
             else:
                 spin.fail("✘")
 
+    def parse_tree(self):
+        """
+        Parse the RSS file for editing, remembering its namespace prefixes.
+
+        ElementTree forgets the prefixes a document uses and writes ns0:, ns1:
+        instead. podcast-dl looks tags up by prefix ("itunes:image"), so a
+        rewritten feed would lose its categories, artwork and episode numbers.
+        """
+        file_path = self.get_file_path()
+        for _, (prefix, uri) in ET.iterparse(file_path, events=['start-ns']):
+            if not prefix:
+                # A default namespace on some nested element (<link xmlns="...Atom">).
+                # Registering it would put the whole feed, <rss> included, in that namespace.
+                continue
+            try:
+                ET.register_namespace(prefix, uri)
+            except ValueError:
+                # Reserved prefixes (ns0, xml, ...) cannot be registered; ElementTree picks its own.
+                log(f"Could not preserve RSS namespace prefix '{prefix}'", "debug")
+        return ET.parse(file_path)
+
+    def write_tree(self, tree):
+        tree.write(self.get_file_path(), encoding='utf-8', xml_declaration=True)
+
     def check_titles(self):
         """
         Check if the episode titles match self.podcast.match_titles
@@ -167,7 +191,7 @@ class Rss:
             return
 
         log(f"Removing episodes that don't match: {self.podcast.match_titles}", "debug")
-        tree = ET.parse(self.get_file_path())
+        tree = self.parse_tree()
         root = tree.getroot()
         channel = root.find('channel')
         if channel is not None:
@@ -175,10 +199,9 @@ class Rss:
             for item in items:
                 title_element = item.find('title')
                 if title_element is not None:
-                    if self.podcast.match_titles.lower() not in title_element.text.lower():
+                    if self.podcast.match_titles.lower() not in (title_element.text or '').lower():
                         channel.remove(item)
-        with self.get_file_path().open('w') as rss_file:
-            rss_file.write(ET.tostring(root, encoding='utf-8').decode('utf-8'))
+        self.write_tree(tree)
     
     def filter_by_date(self):
         """
@@ -213,7 +236,7 @@ class Rss:
                 log(f"Invalid date format for --before: {self.podcast.before_date}. Use YYYY-MM-DD format.", "error")
                 return
         
-        tree = ET.parse(self.get_file_path())
+        tree = self.parse_tree()
         root = tree.getroot()
         channel = root.find('channel')
         if channel is not None:
@@ -229,8 +252,7 @@ class Rss:
                         channel.remove(item)
                         removed_count += 1
                     log(f"Removed {removed_count} episodes, keeping only the latest", "info")
-                    with self.get_file_path().open('w') as rss_file:
-                        rss_file.write(ET.tostring(root, encoding='utf-8').decode('utf-8'))
+                    self.write_tree(tree)
                 return
             
             for item in items:
@@ -259,8 +281,7 @@ class Rss:
                         
             if removed_count > 0:
                 log(f"Removed {removed_count} episodes based on date filters", "info")
-                with self.get_file_path().open('w') as rss_file:
-                    rss_file.write(ET.tostring(root, encoding='utf-8').decode('utf-8'))
+                self.write_tree(tree)
 
     def load_local_file(self):
         """

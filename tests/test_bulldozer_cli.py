@@ -42,6 +42,7 @@ class BulldozerCliTest(unittest.TestCase):
             ) as ask_yes_no:
                 torrent_creator = torrent_creator_cls.return_value
                 torrent_creator.calculate_piece_size.return_value = 21
+                torrent_creator.get_torrent_path.return_value = Path(temp_dir) / "Sample Podcast (2024).torrent"
                 torrent_creator.create_torrent.return_value = Path(temp_dir) / "Sample Podcast (2024).torrent"
 
                 result = module.create_torrent(

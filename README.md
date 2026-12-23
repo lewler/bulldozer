@@ -83,7 +83,7 @@ client:
   active: true
   backend: qbittorrent
   url: http://127.0.0.1:8080
-  save_path: /mnt/Pool/Media/Torrents/grind
+  save_path: /data/torrents/podcasts
   category: grind
   tags:
     - grind
@@ -94,7 +94,10 @@ Notes:
 - Tracker category, type, anonymity, personal release, ads-removed, and extra keywords are resolved at runtime during the upload flow.
 - For no-meta trackers like Unwalled, the uploader will require a square cover JPG and a 16:9 banner JPG unless `upload.require_images` is disabled.
 - After a successful upload, Bulldozer can download the tracker-returned `.torrent` file separately so you can seed with the tracker version.
-- qBittorrent injection uses `client.save_path` when set, otherwise the parent of the processed folder, so qBittorrent can recheck and seed the existing data.
+- qBittorrent injection uses `client.save_path` when set, otherwise the parent of the processed folder, so qBittorrent can recheck and seed the existing data. `client.save_path` must be the place qBittorrent sees the prepared folder in (it only differs from Bulldozer's own path when qBittorrent runs in a container with a different mount point). When the two differ Bulldozer warns and always lets qBittorrent recheck, even with `client.skip_checking: true`.
+- RSS feed URLs (from the feed itself, Podchaser or Podcast Index) are not added to the report links or the tracker description unless you set `publish_feed_url: true`. Custom templates receive the setting as `publish_feed_url`. Leave it off for private or premium feeds: their URL contains your personal token.
+- If the upload succeeds but the tracker's `.torrent` cannot be downloaded afterwards, the upload still counts as done (it is not retried) and client injection is skipped; download the torrent from the tracker and rerun.
+- A finished upload is remembered so a rerun does not upload the same folder twice: yearly split runs keep this in their split-state file, any other folder gets a small hidden `.<folder name>.bulldozer-state.json` next to it (for a staged folder: in the staging root, under the name it was staged as). Delete that file, or choose to redo the upload when asked, to upload again. If the files have changed since the upload you get a warning; nothing is uploaded a second time on its own.
 - qBittorrent credentials can be set in `client.username` / `client.password` or provided via `QBITTORRENT_USERNAME` / `QBITTORRENT_PASSWORD` or `QBT_USER` / `QBT_PASS`.
 - Interactive upload runs default the create-torrent and upload-confirmation prompts to yes so you can step through the flow with Enter.
 
@@ -107,9 +110,11 @@ Example override:
 ```yaml
 staging:
   active: true
-  path: /mnt/Pool/Media/Torrents/.bulldozer-staging
+  path: /data/torrents/podcasts
   mode: hardlink
 ```
+
+`staging.path` and `client.save_path` should point at the same folder, on the same filesystem as your library when using `hardlink` mode.
 
 Notes:
 - `staging.mode: hardlink` creates a seedable working tree without duplicating the underlying media data.
@@ -117,7 +122,9 @@ Notes:
 - If neither `staging.path` nor `client.save_path` is set and staging is forced by upload or client injection, Bulldozer stages into a sibling `.bulldozer-staging` folder next to the source input.
 - qBittorrent injection uses the staged folder, so the returned tracker torrent sees the same layout Bulldozer uploaded.
 - Hardlink staging skips in-place audio tag rewrites by default so the source library is not modified through shared inodes.
-- `staging.overwrite: true` replaces an existing staged folder with the same name before a new run.
+- `staging.overwrite: true` replaces a folder that an earlier Bulldozer run staged under the same name. Bulldozer marks the folders it stages with a hidden `.<name>.bulldozer-staged` file next to them; a folder without that marker is never deleted without asking first (and never when running non-interactively). The marker is tied to the folder it was written for, so it does not carry over to a different folder that later gets the same name.
+- In `hardlink` mode only audio files are hardlinked. RSS, metadata and image files are copied, so editing or censoring them in the staged tree leaves your library untouched.
+- A staged tree is rebuilt from the source on every run, and reports or torrents left by an earlier run are only reused while they still match the files: add an episode to the source and the next run reorganizes, and recreates the torrent.
 - When an active podcast spans multiple years and `split: false`, interactive upload/client runs suggest splitting automatically and default to `yearly` so a single root-folder run can queue one upload per year.
 - Yearly split runs now persist a small split-state file in the staging root so rerunning the same root-folder command can skip years that already uploaded successfully and continue from the next unfinished year.
 - If that split-state file does not exist yet but earlier yearly uploads already produced tracker-returned `.tracker.torrent` files, Bulldozer now backfills completion state from those artifacts on the first rerun and resumes instead of restarting from year one.
@@ -130,9 +137,17 @@ Notes:
 - qBittorrent presence checks now use the torrent infohash, so reruns can tell you when a tracker torrent is already in the client instead of blindly reinjecting it.
 - The Unwalled title helper now formats current incomplete same-year slices as `YYYY Month - Month YYYY`, for example `Wine About It [2026 January - March 2026/M4A - 192kbps]`.
 - Audio filename normalization now prefers sortable date-first names with no brackets, for example `2018-11-30 JIBO IS DEAD!!.mp3` or `2018-12-21 Ep. 01 - Bent iPad Pros.mp3`, which aligns better with Unwalled's broadcast-order sorting expectations.
-- Legacy `Ep.` numbers on unique-date files are stripped during normalization, so reruns converge back to plain `YYYY-MM-DD Title.ext` unless multiple episodes actually share the same broadcast date.
+- A leading episode marker (`Ep. 07 - Title`, `Episode 5: Title`) is dropped when the date is unique and kept as `Ep. NN - ` when several episodes share the broadcast date. Words and numbers inside the title itself (`Part 2`, `Episode 1 Review`) are left alone, and the podcast name is only removed when it is a separate prefix or suffix (`Show - Title`).
+- A rename never replaces another file: if two episodes would end up with the same name, the second keeps its current name and a warning is shown.
 
 ## Upgrading
+
+### Upgrading to 0.7.5
+
+- Episode files are now named `YYYY-MM-DD Title.ext` instead of `Podcast Name - YYYY-MM-DD Title.ext`. This also applies when you rerun Bulldozer on a folder it organized with an older version, which changes the file names inside existing torrents. To keep the old style for new downloads set `podcast_dl.episode_template` back to `'{{podcast_title}} - {{release_year}}-{{release_month}}-{{release_day}} {{title}}'`.
+- The duplicate check now only runs when `dupecheck: true` is set. Before, it ran whenever `api_key` and `dupecheck_url` were filled in.
+- `requirements.txt` is pinned. Run `pip install -r requirements.txt` after pulling.
+- Declining to continue after the duplicate check no longer deletes a local folder you pointed Bulldozer at; only its own download folder is removed.
 
 Upgrading should be fairly simple, but if you're jumping versions it might get messy. In that case, do a fresh install and copy your settings over. To upgrade do the following:
 
@@ -143,7 +158,7 @@ Upgrading should be fairly simple, but if you're jumping versions it might get m
 
 2. Make sure requirements are up-to-date
     ```sh
-     pip install -r requirements.txt --upgrade
+     pip install -r requirements.txt
     ```
 
 3. Run the config checker to see if your config is outdated
@@ -247,6 +262,13 @@ This project is licensed under the MIT License. See the LICENSE file for details
 ## Contributing
 
 Contributions are welcome! Please open an issue or submit a pull request for any changes.
+
+To run the tests:
+
+```sh
+pip install -r requirements-dev.txt
+python -m pytest
+```
 
 ## Acknowledgements
 

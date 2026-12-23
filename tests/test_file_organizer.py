@@ -4,7 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from classes.file_organizer import FileOrganizer
+from classes.file_organizer import FileOrganizer, safe_rename
+from classes.staging_manager import is_bulldozer_owned, mark_bulldozer_owned
 
 
 class FileOrganizerStagingTest(unittest.TestCase):
@@ -130,7 +131,7 @@ class FileOrganizerSplitTest(unittest.TestCase):
         return podcast, old_file, current_file
 
     def patch_current_year(self, year):
-        return patch("classes.file_organizer.datetime", autospec=True, **{"now.return_value": SimpleNamespace(year=year)})
+        return patch("classes.file_organizer.get_current_year", return_value=year)
 
     def test_check_split_does_not_prompt_when_not_interactive(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -259,6 +260,8 @@ class FileOrganizerSplitTest(unittest.TestCase):
             stale_current_year.mkdir()
             (stale_start_year / "stale.txt").write_text("old")
             (stale_current_year / "stale.txt").write_text("old")
+            mark_bulldozer_owned(stale_start_year)
+            mark_bulldozer_owned(stale_current_year)
 
             with self.patch_current_year(2026), \
                 patch("classes.file_organizer.is_interactive_terminal", return_value=True), \
@@ -270,6 +273,239 @@ class FileOrganizerSplitTest(unittest.TestCase):
             self.assertTrue((stale_start_year / "2025 episode.mp3").exists())
             self.assertTrue((stale_current_year / "2026 episode.mp3").exists())
             ask_yes_no.assert_not_called()
+
+    def test_check_split_yearly_asks_before_replacing_folders_it_did_not_stage(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            podcast, _, _ = self.make_podcast(temp_dir)
+            organizer = FileOrganizer(
+                podcast,
+                {
+                    "split": "yearly",
+                    "staging": {"active": True, "overwrite": True},
+                    "_staging_runtime": {"active": True},
+                },
+            )
+            foreign = podcast.folder_path.parent / "Sample Podcast (2026)"
+            foreign.mkdir()
+            (foreign / "seeding.mp3").write_text("someone's data")
+
+            with self.patch_current_year(2026), \
+                patch("classes.file_organizer.ask_yes_no", return_value=False) as ask_yes_no:
+                split_paths = organizer.check_split()
+
+            ask_yes_no.assert_called_once()
+            self.assertTrue((foreign / "seeding.mp3").exists())
+            # The declined year is not queued and its episode stays with the first year.
+            self.assertEqual(split_paths, [podcast.folder_path])
+            self.assertTrue((podcast.folder_path / "2026 episode.mp3").exists())
+
+    def test_check_split_yearly_never_deletes_a_source_already_named_for_its_first_year(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            podcast, old_file, current_file = self.make_podcast(temp_dir)
+            source = podcast.folder_path.parent / "Sample Podcast (2025)"
+            podcast.folder_path.rename(source)
+            podcast.folder_path = source
+            podcast.analyzer.file_dates = {
+                "2025-08-01": [source / old_file.name],
+                "2026-02-01": [source / current_file.name],
+            }
+            organizer = FileOrganizer(podcast, {"split": "yearly"})
+
+            with self.patch_current_year(2026), \
+                patch("classes.file_organizer.ask_yes_no", return_value=True) as ask_yes_no:
+                split_paths = organizer.check_split()
+
+            ask_yes_no.assert_not_called()
+            year_folder = source.parent / "Sample Podcast (2026)"
+            self.assertEqual(split_paths, [source, year_folder])
+            self.assertTrue((source / old_file.name).exists())
+            self.assertTrue((year_folder / current_file.name).exists())
+
+    def test_check_split_yearly_skips_years_without_episodes(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            podcast, old_file, current_file = self.make_podcast(temp_dir)
+            podcast.analyzer.earliest_year = 2023
+            early_file = podcast.folder_path / "2023 episode.mp3"
+            early_file.write_text("early")
+            unknown_file = podcast.folder_path / "undated.mp3"
+            unknown_file.write_text("undated")
+            podcast.analyzer.file_dates = {
+                "2023-03-01": [early_file],
+                "2025-08-01": [old_file],
+                "2026-02-01": [current_file],
+                "Unknown": [unknown_file],
+            }
+            organizer = FileOrganizer(podcast, {"split": "yearly"})
+
+            with self.patch_current_year(2026):
+                split_paths = organizer.check_split()
+
+            parent = podcast.folder_path.parent
+            self.assertEqual(
+                [path.name for path in split_paths],
+                ["Sample Podcast (2023)", "Sample Podcast (2025)", "Sample Podcast (2026)"],
+            )
+            self.assertFalse((parent / "Sample Podcast (2024)").exists())
+            self.assertTrue((parent / "Sample Podcast (2023)" / "undated.mp3").exists())
+
+    def test_check_split_marks_year_folders_created_inside_a_staged_tree(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            podcast, _, _ = self.make_podcast(temp_dir)
+            mark_bulldozer_owned(podcast.folder_path)
+            organizer = FileOrganizer(podcast, {"split": "yearly", "_staging_runtime": {"active": True}})
+
+            with self.patch_current_year(2026):
+                split_paths = organizer.check_split()
+
+            self.assertEqual(len(split_paths), 2)
+            for path in split_paths:
+                self.assertTrue(is_bulldozer_owned(path), path)
+            self.assertFalse(is_bulldozer_owned(Path(temp_dir) / "Sample Podcast"))
+
+
+class FileOrganizerRenameSafetyTest(unittest.TestCase):
+    def make_organizer(self, temp_dir, name="Show", config=None, file_dates=None):
+        folder = Path(temp_dir) / name
+        folder.mkdir()
+        analyzer = SimpleNamespace(update_file_path=Mock(), file_dates=file_dates or {}, original_files={})
+        podcast = SimpleNamespace(
+            folder_path=folder,
+            name=name,
+            analyzer=analyzer,
+            rss=SimpleNamespace(get_episodes=Mock(return_value=[])),
+        )
+        return FileOrganizer(podcast, config or {}), folder
+
+    def sortable_name(self, organizer, folder, filename, date):
+        file_path = folder / filename
+        file_path.write_text(filename)
+        return organizer.apply_sortable_audio_filename(file_path, date).name
+
+    def test_words_and_numbers_inside_a_title_are_kept(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            organizer, folder = self.make_organizer(temp_dir)
+            cases = {
+                "2026-01-01 The 100 Best Phase 2 Route 66.mp3": "2026-01-01 The 100 Best Phase 2 Route 66.mp3",
+                "2026-01-02 Star Wars Episode 1 Review.mp3": "2026-01-02 Star Wars Episode 1 Review.mp3",
+                "2026-01-03 The Heist Part 2.mp3": "2026-01-03 The Heist Part 2.mp3",
+                "2026-01-04 Spider-Man Returns.mp3": "2026-01-04 Spider-Man Returns.mp3",
+            }
+            for filename, expected in cases.items():
+                self.assertEqual(self.sortable_name(organizer, folder, filename, filename[:10]), expected)
+
+    def test_brackets_and_hyphenated_names_survive(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            organizer, folder = self.make_organizer(temp_dir, name="X")
+            cases = {
+                "2026-01-01 Interview (Part 1).mp3": "2026-01-01 Interview (Part 1).mp3",
+                "2026-01-02 (Bonus) Live Show.mp3": "2026-01-02 (Bonus) Live Show.mp3",
+                "2026-01-03 X-Men Retrospective.mp3": "2026-01-03 X-Men Retrospective.mp3",
+                "2026-01-04 Planet-X.mp3": "2026-01-04 Planet-X.mp3",
+                "X - 2026-01-05 The Start.mp3": "2026-01-05 The Start.mp3",
+                "X: 2026-01-06 The Middle.mp3": "2026-01-06 The Middle.mp3",
+            }
+            for filename, expected in cases.items():
+                self.assertEqual(self.sortable_name(organizer, folder, filename, expected[:10]), expected)
+
+    def test_name_that_is_only_a_date_becomes_just_the_date(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            organizer, folder = self.make_organizer(temp_dir)
+            cases = {
+                "2026-01-05.mp3": "2026-01-05.mp3",
+                "2026-01-06 January 6, 2026.mp3": "2026-01-06.mp3",
+                "[2026-01-07].mp3": "2026-01-07.mp3",
+            }
+            for filename, expected in cases.items():
+                self.assertEqual(self.sortable_name(organizer, folder, filename, expected[:10]), expected)
+
+    def test_title_starting_with_an_ellipsis_keeps_it(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            organizer, folder = self.make_organizer(temp_dir)
+            self.assertEqual(
+                self.sortable_name(organizer, folder, "2026-01-08 ...And Justice for All.mp3", "2026-01-08"),
+                "2026-01-08 ...And Justice for All.mp3",
+            )
+
+    def test_podcast_name_is_only_removed_as_a_delimited_prefix_or_suffix(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            organizer, folder = self.make_organizer(temp_dir, name="Serial")
+            self.assertEqual(
+                self.sortable_name(organizer, folder, "2026-01-01 Serial Killers Among Us.mp3", "2026-01-01"),
+                "2026-01-01 Serial Killers Among Us.mp3",
+            )
+            self.assertEqual(
+                self.sortable_name(organizer, folder, "Serial - 2026-01-02 The Alibi.mp3", "2026-01-02"),
+                "2026-01-02 The Alibi.mp3",
+            )
+
+    def test_same_day_episodes_that_normalize_alike_do_not_overwrite_each_other(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            organizer, folder = self.make_organizer(temp_dir)
+            first = folder / "2026-01-02 Interview.mp3"
+            second = folder / "Show - 2026-01-02 Interview.mp3"
+            first.write_text("first")
+            second.write_text("second")
+
+            with patch("classes.file_organizer.announce"):
+                result = organizer.apply_sortable_audio_filename(second, "2026-01-02")
+
+            self.assertEqual(result, second)
+            self.assertEqual(first.read_text(), "first")
+            self.assertEqual(second.read_text(), "second")
+
+    def test_leading_episode_number_is_kept_when_the_date_is_shared(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            organizer, folder = self.make_organizer(temp_dir)
+            first = folder / "2026-01-02 Episode 5 - Interview Part 1.mp3"
+            second = folder / "2026-01-02 Episode 6 - Interview Part 2.mp3"
+            organizer.podcast.analyzer.file_dates = {"2026-01-02": [first, second]}
+
+            self.assertEqual(self.sortable_name(organizer, folder, first.name, "2026-01-02"), "2026-01-02 Ep. 5 - Interview Part 1.mp3")
+            self.assertEqual(self.sortable_name(organizer, folder, second.name, "2026-01-02"), "2026-01-02 Ep. 6 - Interview Part 2.mp3")
+
+    def test_safe_rename_refuses_to_replace_another_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "a.mp3"
+            target = Path(temp_dir) / "b.mp3"
+            source.write_text("a")
+            target.write_text("b")
+
+            with patch("classes.file_organizer.announce"):
+                self.assertEqual(safe_rename(source, target), source)
+
+            self.assertEqual(target.read_text(), "b")
+            self.assertEqual(safe_rename(source, Path(temp_dir) / "c.mp3"), Path(temp_dir) / "c.mp3")
+
+    def test_pad_episode_numbers_ignores_numbers_that_follow_ordinary_words(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            organizer, folder = self.make_organizer(temp_dir)
+            (folder / "2026-01-01 The 2024 Review.mp3").write_text("a")
+            (folder / "2026-01-02 Ep 5 - Hello.mp3").write_text("b")
+            (folder / "2026-01-03 Ep 12 - World.mp3").write_text("c")
+
+            organizer.pad_episode_numbers()
+
+            self.assertEqual(
+                sorted(path.name for path in folder.iterdir()),
+                ["2026-01-01 The 2024 Review.mp3", "2026-01-02 Ep 05 - Hello.mp3", "2026-01-03 Ep 12 - World.mp3"],
+            )
+            organizer.podcast.analyzer.update_file_path.assert_called_once_with(
+                folder / "2026-01-02 Ep 5 - Hello.mp3", folder / "2026-01-02 Ep 05 - Hello.mp3"
+            )
+
+    def test_assign_episode_numbers_accepts_the_pre_0_7_5_format_placeholders(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            organizer, folder = self.make_organizer(
+                temp_dir,
+                config={"conflicing_dates_replacement": "{prefix} - {date} Ep. {episode} - {suffix}"},
+            )
+            organizer.podcast.rss.get_episodes.return_value = ["Hello World"]
+            file_path = folder / "2026-01-02 Hello World.mp3"
+            file_path.write_text("episode")
+
+            organizer.assign_episode_numbers_from_rss({"2026-01-02": [file_path]})
+
+            self.assertTrue((folder / "Show - 2026-01-02 Ep. 1 - Hello World.mp3").exists())
 
 
 if __name__ == "__main__":
